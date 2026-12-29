@@ -23,6 +23,12 @@ struct NodeDetailSheet: View {
 
             if let bd = breakdown {
                 scoreBreakdownSection(bd)
+            } else if node.isAvailable {
+                messageBox(
+                    title: "尚未进行真实数据面带宽实测",
+                    text: "该节点目前仅完成了零切流连通探测。空包延迟无法反映真实带宽与大包传输质量，请点击右下角「单独实测」测量稳态吞吐与真实 HTTPS 首包时间。",
+                    color: .accentColor
+                )
             }
 
             metricsGrid
@@ -51,7 +57,7 @@ struct NodeDetailSheet: View {
             if let gateReason = breakdown?.gateReason, breakdown?.gateMultiplier ?? 1 < 1 {
                 messageBox(title: "场景短板门控触发", text: gateReason, color: .orange)
             } else if let warning = node.warningMessage {
-                messageBox(title: "注意事项", text: warning, color: .orange)
+                messageBox(title: "实测诊断提示", text: warning, color: .orange)
             }
 
             if let error = node.errorMessage {
@@ -63,7 +69,7 @@ struct NodeDetailSheet: View {
             footerButtons
         }
         .padding(20)
-        .frame(width: 600, height: 560)
+        .frame(width: 620, height: 580)
     }
 
     private var headerSection: some View {
@@ -84,6 +90,14 @@ struct NodeDetailSheet: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background((node.metadata.isHighMultiplier ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
+                    if node.isBurstThrottled {
+                        Text("突发限速掉速")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
                     if node.name == currentNodeName {
                         Text("当前节点")
                             .font(.system(size: 10, weight: .medium))
@@ -95,13 +109,13 @@ struct NodeDetailSheet: View {
                 }
                 HStack(spacing: 12) {
                     if let testedAt = node.lastTestedAt {
-                        Text("最近测试：\(testedAt.formatted(date: .abbreviated, time: .standard))")
+                        Text("最近实测：\(testedAt.formatted(date: .abbreviated, time: .standard))")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     if node.recentScores.count >= 2 {
                         let trend = node.recentScores.map(String.init).joined(separator: " → ")
-                        Text("近期评分轨迹：\(trend)")
+                        Text("近期实测分轨迹：\(trend)")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -117,7 +131,7 @@ struct NodeDetailSheet: View {
             VStack(spacing: 2) {
                 Text("\(bd.totalScore)")
                     .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(bd.totalScore >= 78 ? .green : (bd.totalScore >= 55 ? Color.accentColor : .orange))
+                    .foregroundStyle(bd.totalScore >= 78 ? .green : (bd.totalScore >= 52 ? Color.accentColor : .orange))
                 Text(profile.shortTitle)
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -126,12 +140,12 @@ struct NodeDetailSheet: View {
             .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
 
             HStack(spacing: 10) {
-                subScorePill("单流", bd.singleScore)
-                subScorePill("并发", bd.parallelScore)
-                subScorePill("延迟", bd.latencyScore)
-                subScorePill("抗抖动", bd.jitterScore)
-                subScorePill("抗膨胀", bd.bloatScore)
-                subScorePill("服务可达", bd.reachabilityScore)
+                subScorePill("单流稳态", bd.singleScore)
+                subScorePill("并发扩展", bd.parallelScore)
+                subScorePill("首包响应", bd.latencyScore)
+                subScorePill("传输平稳", bd.jitterScore)
+                subScorePill("抗满载膨胀", bd.bloatScore)
+                subScorePill("服务真解锁", bd.reachabilityScore)
             }
         }
     }
@@ -152,19 +166,19 @@ struct NodeDetailSheet: View {
     private var metricsGrid: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 9) {
             GridRow {
-                detailItem("空载延迟", value: latencyText)
-                detailItem("延迟抖动 / 丢包", value: jitterAndLossText)
-                detailItem("满载延迟 / 增量", value: loadedAndBloatText)
+                detailItem("真实 HTTPS 首包 (TTFB)", value: node.ttfbMs.map { String(format: "%.0f ms", $0) } ?? "—")
+                detailItem("目标服务探针耗时", value: node.serviceProbeMedianDelayMs.map { String(format: "%.0f ms", $0) } ?? "—")
+                detailItem("空包延迟 (generate_204)", value: pingAndLossText)
             }
             GridRow {
-                detailItem("单连接稳态", value: (node.singleMedianSpeed ?? node.pilotSpeed).map { String(format: "%.2f MB/s", $0) } ?? "—")
+                detailItem("单流持续稳态", value: node.sustainedSpeed.map { String(format: "%.2f MB/s", $0) } ?? "—")
+                detailItem("前段峰值 → 后段稳态", value: burstVsTailText)
                 detailItem("4 路并发吞吐", value: node.parallelSpeed.map { String(format: "%.2f MB/s", $0) } ?? "—")
-                detailItem("首包响应 (TTFB)", value: node.ttfbMs.map { String(format: "%.0f ms", $0) } ?? "—")
             }
             GridRow {
-                detailItem("物理下载流量", value: node.bytesDownloaded > 0 ? String(format: "%.1f MB", node.bytesDownloaded / 1_000_000) : "—")
-                detailItem("折算订阅计费流量", value: node.billedBytesDownloaded > 0 ? String(format: "%.1f MB", node.billedBytesDownloaded / 1_000_000) : "—")
-                detailItem("漏斗到达阶段", value: stageLabel)
+                detailItem("满载延迟 / 队列增量", value: loadedAndBloatText)
+                detailItem("物理 / 折算计费流量", value: trafficText)
+                detailItem("评测阶段状态", value: stageLabel)
             }
         }
         .padding(12)
@@ -173,7 +187,7 @@ struct NodeDetailSheet: View {
 
     private var serviceMatrixSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Stage 0 零切流目标服务连通性")
+            Text("目标服务状态码真解锁探测（如 OpenAI 401 vs 403 / Gemini 200 vs 302）")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
@@ -196,7 +210,7 @@ struct NodeDetailSheet: View {
         let maxRate = max(node.throughputSparkline.max() ?? 1.0, 1.0)
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("单流吞吐爬升与稳态曲线（峰值 \(String(format: "%.1f MB/s", maxRate))）")
+                Text("3.3s 单流吞吐曲线（灰色为慢启动预热剔除段 · 峰值 \(String(format: "%.1f MB/s", maxRate))）")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -204,14 +218,17 @@ struct NodeDetailSheet: View {
             HStack(alignment: .bottom, spacing: 4) {
                 ForEach(Array(node.throughputSparkline.enumerated()), id: \.offset) { idx, rate in
                     let heightRatio = max(0.10, rate / maxRate)
+                    let barColor: Color = idx < 3
+                        ? Color.secondary.opacity(0.35)
+                        : (node.isBurstThrottled && idx >= 8 ? Color.orange.opacity(0.85) : Color.accentColor.opacity(0.82))
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(idx < 3 ? Color.secondary.opacity(0.35) : Color.accentColor.opacity(0.8))
+                        .fill(barColor)
                         .frame(maxWidth: .infinity)
-                        .frame(height: CGFloat(36.0 * heightRatio))
-                        .help(String(format: "%.2f MB/s", rate))
+                        .frame(height: CGFloat(38.0 * heightRatio))
+                        .help(String(format: "第 %d 段：%.2f MB/s", idx + 1, rate))
                 }
             }
-            .frame(height: 38, alignment: .bottom)
+            .frame(height: 40, alignment: .bottom)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
@@ -234,7 +251,7 @@ struct NodeDetailSheet: View {
                 dismiss()
                 onTestSingle()
             } label: {
-                Label("单独测速", systemImage: "speedometer")
+                Label("单独实测", systemImage: "speedometer")
             }
             .buttonStyle(.bordered)
             .disabled(isBusy)
@@ -250,19 +267,26 @@ struct NodeDetailSheet: View {
         }
     }
 
-    private var latencyText: String {
-        if let delay = node.delayMs {
-            return String(format: "%.0f ms", delay)
+    private var pingAndLossText: String {
+        guard let delay = node.delayMs else {
+            return node.isTimedOut ? "超时" : "待检测"
         }
-        return node.isTimedOut ? "超时" : "待检测"
+        if node.probeLossRate > 0 {
+            return String(format: "%.0f ms (丢包 %d%%)", delay, Int((node.probeLossRate * 100).rounded()))
+        }
+        return String(format: "%.0f ms", delay)
     }
 
-    private var jitterAndLossText: String {
-        let j = node.jitterMs.map { String(format: "%.1f ms", $0) } ?? "—"
-        if node.probeLossRate > 0 {
-            return "\(j) (丢包 \(Int((node.probeLossRate * 100).rounded()))%)"
+    private var burstVsTailText: String {
+        if let peak = node.peakBurstSpeed, let tail = node.tailSteadySpeed {
+            return String(format: "%.1f → %.1f MB/s", peak, tail)
         }
-        return j
+        return "平稳无断崖"
+    }
+
+    private var trafficText: String {
+        guard node.bytesDownloaded > 0 else { return "—" }
+        return String(format: "%.1f / %.1f MB", node.bytesDownloaded / 1_000_000, node.billedBytesDownloaded / 1_000_000)
     }
 
     private var loadedAndBloatText: String {
@@ -276,9 +300,9 @@ struct NodeDetailSheet: View {
     private var stageLabel: String {
         if node.skippedDownloadDueToMultiplier { return "高倍率保护跳过下载" }
         switch node.funnelStageReached {
-        case 2: return "Stage 2 决赛圈完整压测"
-        case 1: return "Stage 1 极速摸底与路由验真"
-        default: return node.isAvailable ? "Stage 0 零切流连通探测" : "未完成"
+        case 2: return "稳态 + 4路并发抗膨胀实测"
+        case 1: return "3.3s 稳态 + 路由验真实测"
+        default: return node.isAvailable ? "仅连通初筛（未测带宽）" : "未完成"
         }
     }
 

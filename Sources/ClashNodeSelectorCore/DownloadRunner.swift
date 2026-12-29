@@ -94,6 +94,49 @@ public struct ProxyConfiguration: Equatable, Sendable {
     }
 }
 
+/// Synchronizes high-speed stream termination with `/connections` route verification so fast nodes never close before snapshot capture.
+public final class RouteCaptureGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolved = false
+    private var waiters: [@Sendable () -> Void] = []
+
+    public init() {}
+
+    public var isResolved: Bool {
+        lock.withLock { resolved }
+    }
+
+    public func resolve() {
+        let callbacks: [@Sendable () -> Void] = lock.withLock {
+            guard !resolved else { return [] }
+            resolved = true
+            let list = waiters
+            waiters.removeAll()
+            return list
+        }
+        for cb in callbacks {
+            cb()
+        }
+    }
+
+    public func waitOrTimeout(maxWaitMs: Int = 360, action: @escaping @Sendable () -> Void) {
+        let runImmediately: Bool = lock.withLock {
+            if resolved {
+                return true
+            }
+            waiters.append(action)
+            return false
+        }
+        if runImmediately {
+            action()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(maxWaitMs)) { [weak self] in
+            self?.resolve()
+        }
+    }
+}
+
 public final class HoldProbeHandle: @unchecked Sendable {
     private let lock = NSLock()
     private var session: URLSession?
@@ -150,6 +193,9 @@ public struct DownloadRunner: Sendable {
         targetActiveDuration: Double,
         maxBytes: Double,
         maxWallTime: Int = 25,
+        earlyAbortBelowBytesPerSec: Double? = nil,
+        routeCaptureGate: RouteCaptureGate? = nil,
+        onConnectionActive: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)? = nil
     ) async throws -> StreamTrace {
         guard let targetURL = URL(string: url) else {
@@ -163,7 +209,9 @@ public struct DownloadRunner: Sendable {
             launchTime: launchTime,
             targetActiveDuration: targetActiveDuration,
             maxBytes: maxBytes,
-            onConnectionActive: nil,
+            earlyAbortBelowBytesPerSec: earlyAbortBelowBytesPerSec,
+            routeCaptureGate: routeCaptureGate,
+            onConnectionActive: onConnectionActive,
             onProgress: onProgress
         )
 
@@ -214,12 +262,13 @@ public struct DownloadRunner: Sendable {
         sessionConfig.urlCache = nil
         sessionConfig.httpCookieStorage = nil
         sessionConfig.waitsForConnectivity = false
-        sessionConfig.timeoutIntervalForRequest = 5
-        sessionConfig.timeoutIntervalForResource = 8
+        sessionConfig.timeoutIntervalForRequest = 6
+        sessionConfig.timeoutIntervalForResource = 9
 
         let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
-        var request = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        var request = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 9)
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let proxyAuth = proxyConfig.basicProxyAuthorizationHeader {
             request.setValue(proxyAuth, forHTTPHeaderField: "Proxy-Authorization")
         }
@@ -232,8 +281,10 @@ public struct DownloadRunner: Sendable {
 }
 
 private final class ProbeHoldDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     private let proxyConfig: ProxyConfiguration
     private weak var handle: HoldProbeHandle?
+    private var suspendedOnFirstChunk = false
 
     init(proxyConfig: ProxyConfiguration, handle: HoldProbeHandle) {
         self.proxyConfig = proxyConfig
@@ -258,6 +309,23 @@ private final class ProbeHoldDelegate: NSObject, URLSessionDataDelegate, @unchec
         completionHandler(.performDefaultHandling, nil)
     }
 
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        // Freeze the TCP stream immediately after the first data chunk (~1-16 KB) so the connection
+        // stays alive in Mihomo `/connections` for route inspection without downloading a full megabyte!
+        let shouldSuspend = lock.withLock { () -> Bool in
+            guard !suspendedOnFirstChunk else { return false }
+            suspendedOnFirstChunk = true
+            return true
+        }
+        if shouldSuspend {
+            dataTask.suspend()
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         handle?.markCompleted(error: error)
         session.finishTasksAndInvalidate()
@@ -278,6 +346,8 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
     private let launchTime: Double
     private let targetActiveDuration: Double
     private let maxBytes: Double
+    private let earlyAbortBelowBytesPerSec: Double?
+    private let routeCaptureGate: RouteCaptureGate?
     private let onConnectionActive: (@Sendable () -> Void)?
     private let onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)?
 
@@ -288,6 +358,7 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
 
     private var firstByteTime: Double?
     private var endTime: Double
+    private var frozenMetrics: (totalBytes: Double, firstByte: Double, endTime: Double, ticks: [ThroughputTick])?
     private var totalBytes: Double = 0
     private var ticks: [ThroughputTick] = []
     private var lastReportTime: Double = 0
@@ -301,6 +372,8 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
         launchTime: Double,
         targetActiveDuration: Double,
         maxBytes: Double,
+        earlyAbortBelowBytesPerSec: Double?,
+        routeCaptureGate: RouteCaptureGate?,
         onConnectionActive: (@Sendable () -> Void)?,
         onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)?
     ) {
@@ -309,6 +382,8 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
         self.endTime = launchTime
         self.targetActiveDuration = targetActiveDuration
         self.maxBytes = maxBytes
+        self.earlyAbortBelowBytesPerSec = earlyAbortBelowBytesPerSec
+        self.routeCaptureGate = routeCaptureGate
         self.onConnectionActive = onConnectionActive
         self.onProgress = onProgress
     }
@@ -348,26 +423,72 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
 
     private func checkTimeouts(maxWallTime: TimeInterval) {
         let now = ProcessInfo.processInfo.systemUptime
-        let (fb, elapsedWall) = lock.withLock { (firstByteTime, now - launchTime) }
-        if let fb, (now - fb) >= targetActiveDuration {
-            requestStop(reason: .timeWindowReached)
-        } else if elapsedWall >= maxWallTime {
-            requestStop(reason: fb != nil ? .timeWindowReached : .completed)
+        let (fb, bytes, elapsedWall) = lock.withLock { (firstByteTime, totalBytes, now - launchTime) }
+        if let fb {
+            let activeDt = now - fb
+            if activeDt >= targetActiveDuration {
+                requestStop(reason: .timeWindowReached, freezeAt: now)
+                return
+            }
+            if let floorRate = earlyAbortBelowBytesPerSec,
+               activeDt >= 1.85,
+               (bytes / activeDt) < floorRate {
+                requestStop(reason: .timeWindowReached, freezeAt: now)
+                return
+            }
+        }
+        if elapsedWall >= maxWallTime {
+            requestStop(reason: fb != nil ? .timeWindowReached : .completed, freezeAt: now)
         }
     }
 
-    private func requestStop(reason: StopReason) {
-        let taskToCancel: URLSessionDataTask? = lock.withLock {
+    private func requestStop(reason: StopReason, freezeAt: Double? = nil) {
+        let action: (task: URLSessionDataTask?, waitForGate: Bool) = lock.withLock {
             if case .completed = stopReason {
                 stopReason = reason
             } else if case .cancelled = reason {
                 stopReason = .cancelled
             }
-            guard !stopIssued else { return nil }
+            guard !stopIssued else {
+                // If externally cancelled while suspended waiting for RouteCaptureGate, force cancel right away.
+                if case .cancelled = reason {
+                    return (task, false)
+                }
+                return (nil, false)
+            }
             stopIssued = true
-            return task
+
+            if frozenMetrics == nil, totalBytes > 0 {
+                let effectiveEnd = max(endTime, freezeAt ?? endTime)
+                let fb = firstByteTime ?? effectiveEnd
+                var finalTicks = ticks
+                if (finalTicks.last?.bytes ?? 0) < totalBytes {
+                    finalTicks.append(ThroughputTick(time: effectiveEnd, bytes: totalBytes))
+                }
+                frozenMetrics = (totalBytes, fb, effectiveEnd, finalTicks)
+            }
+
+            let needsGateWait: Bool
+            switch reason {
+            case .timeWindowReached, .byteBudgetReached:
+                needsGateWait = (routeCaptureGate != nil && routeCaptureGate?.isResolved == false)
+            case .completed, .httpError, .cancelled:
+                needsGateWait = false
+            }
+            return (task, needsGateWait)
         }
-        taskToCancel?.cancel()
+
+        guard let taskToControl = action.task else { return }
+        if action.waitForGate, let gate = routeCaptureGate {
+            // Pause receiving bytes immediately so fast nodes stay visible in Mihomo `/connections`
+            // for up to 360ms without distorting throughput timestamps or consuming extra quota.
+            taskToControl.suspend()
+            gate.waitOrTimeout(maxWaitMs: 360) {
+                taskToControl.cancel()
+            }
+        } else {
+            taskToControl.cancel()
+        }
     }
 
     func urlSession(
@@ -420,6 +541,7 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
         var fireActive = false
 
         lock.withLock {
+            guard !stopIssued else { return }
             if !notifiedActive {
                 notifiedActive = true
                 fireActive = true
@@ -433,16 +555,20 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
                 ticks.append(ThroughputTick(time: now, bytes: totalBytes))
             }
             if let fb = firstByteTime {
+                let activeDt = now - fb
                 if totalBytes >= maxBytes {
                     stopTrigger = .byteBudgetReached
-                } else if (now - fb) >= targetActiveDuration {
+                } else if activeDt >= targetActiveDuration {
+                    stopTrigger = .timeWindowReached
+                } else if let floorRate = earlyAbortBelowBytesPerSec,
+                          activeDt >= 1.85,
+                          (totalBytes / activeDt) < floorRate {
                     stopTrigger = .timeWindowReached
                 }
-                if now - lastReportTime >= 0.18 {
+                if now - lastReportTime >= 0.16 {
                     lastReportTime = now
-                    let dt = now - fb
-                    if dt >= 0.20 {
-                        progressSnapshot = (totalBytes, totalBytes / dt)
+                    if activeDt >= 0.20 {
+                        progressSnapshot = (totalBytes, totalBytes / activeDt)
                     }
                 }
             }
@@ -455,12 +581,15 @@ private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, 
             onProgress?(progressSnapshot.0, progressSnapshot.1)
         }
         if let stopTrigger {
-            requestStop(reason: stopTrigger)
+            requestStop(reason: stopTrigger, freezeAt: now)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let snapshot: (StopReason, Double, Double, Double, [ThroughputTick]) = lock.withLock {
+            if let frozen = frozenMetrics {
+                return (stopReason, frozen.totalBytes, frozen.firstByte, frozen.endTime, frozen.ticks)
+            }
             let fb = firstByteTime ?? endTime
             var finalTicks = ticks
             if totalBytes > 0, (finalTicks.last?.bytes ?? 0) < totalBytes {

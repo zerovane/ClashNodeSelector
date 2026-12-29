@@ -68,10 +68,15 @@ struct MihomoClientTests {
         #expect(aiGroup?.isDedicatedSubGroup == true)
     }
 
-    @Test func directModeAndDirectRuleGenerateWarnings() throws {
+    @Test func directModeAndRuleSetAppleDirectGenerateWarnings() throws {
         let proxiesObj: [String: Any] = [
             "proxies": [
-                "PROXY": [
+                "GLOBAL": [
+                    "type": "Selector",
+                    "now": "US-01",
+                    "all": ["US-01"]
+                ],
+                "节点选择": [
                     "type": "Selector",
                     "now": "US-01",
                     "all": ["US-01"]
@@ -91,20 +96,21 @@ struct MihomoClientTests {
         #expect(directModeSnapshot.directRuleWarning != nil)
         #expect(directModeSnapshot.proxyAddress == "socks5h://127.0.0.1:7898")
 
-        let directRuleSnapshot = try SnapshotParser.buildSnapshot(
-            versionObject: ["version": "v1.18"],
+        // Verify RULE mode deprioritizes GLOBAL and detects RULE-SET apple -> DIRECT!
+        let appleRuleSetSnapshot = try SnapshotParser.buildSnapshot(
+            versionObject: ["version": "v1.19"],
             configObject: ["mixed-port": 7897, "mode": "rule"],
             proxiesObject: proxiesObj,
             rulesObject: [
                 "rules": [
-                    ["type": "DOMAIN-SUFFIX", "payload": "cloudflare.com", "proxy": "DIRECT"],
-                    ["type": "MATCH", "payload": "", "proxy": "PROXY"]
+                    ["type": "RULE-SET", "payload": "apple", "proxy": "DIRECT"],
+                    ["type": "MATCH", "payload": "", "proxy": "节点选择"]
                 ]
             ],
-            speedHost: "speed.cloudflare.com",
-            controllerDescription: "HTTP"
+            speedHost: "mensura.cdn-apple.com",
+            controllerDescription: "Unix Socket"
         )
-        #expect(directRuleSnapshot.directRuleWarning != nil)
-        #expect(directRuleSnapshot.directRuleWarning?.contains("DIRECT") == true)
+        #expect(appleRuleSetSnapshot.activeGroupName == "节点选择")
+        #expect(appleRuleSetSnapshot.directRuleWarning?.contains("DIRECT") == true)
     }
 }

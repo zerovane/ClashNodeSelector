@@ -36,7 +36,7 @@ public final class AppModel: ObservableObject {
     @Published public var scenarioProfile: ScenarioProfile = .streaming {
         didSet { savePreferences() }
     }
-    @Published public var candidateLimit: Int = 8 {
+    @Published public var candidateLimit: Int = 12 {
         didSet { savePreferences() }
     }
     @Published public var testScope: TestScope = .topByLatency {
@@ -62,9 +62,10 @@ public final class AppModel: ObservableObject {
     private var lastSnapshot: CoreSnapshot?
     private var stopRequested = false
     private var activeTask: Task<Void, Never>?
-    private var pendingRestoration: (group: String, originalNode: String)?
+    private var pendingRestorations: [(group: String, originalNode: String)] = []
 
     private enum Keys {
+        static let prefSchemaVersion = "cns.prefSchemaVersion"
         static let scenarioProfile = "cns.scenarioProfile"
         static let candidateLimit = "cns.candidateLimit"
         static let testScope = "cns.testScope"
@@ -72,7 +73,7 @@ public final class AppModel: ObservableObject {
         static let sortMode = "cns.sortMode"
         static let activeGroupName = "cns.activeGroupName"
         static let settings = "cns.controllerSettings"
-        static let cachedResultsPrefix = "cns.cachedResults.v2."
+        static let cachedResultsPrefix = "cns.cachedResults.v3."
     }
 
     public init(
@@ -93,7 +94,7 @@ public final class AppModel: ObservableObject {
     }
 
     public var latencyTested: Bool {
-        nodes.contains { $0.latencyStatus != .untested }
+        nodes.contains { $0.latencyStatus != .untested || !$0.serviceProbes.isEmpty }
     }
 
     public var availableCount: Int {
@@ -101,33 +102,40 @@ public final class AppModel: ObservableObject {
     }
 
     public var testedSpeedCount: Int {
-        nodes.filter { ($0.singleMedianSpeed ?? $0.pilotSpeed) != nil && $0.routeVerified == true }.count
+        nodes.filter(\.hasVerifiedThroughput).count
     }
 
+    /// Strictly recommends ONLY nodes that have verified data-plane throughput (`hasVerifiedThroughput == true`).
+    /// Never recommends latency-only nodes.
     public var bestNode: NodeResult? {
-        let verifiedCandidates = nodes.filter {
-            $0.routeVerified != false
-                && !$0.isTimedOut
-                && $0.errorMessage == nil
-                && (($0.routeVerified == true && $0.medianSpeed != nil) || !$0.serviceProbes.isEmpty)
-        }
-        let speedVerified = verifiedCandidates.filter { $0.routeVerified == true && $0.medianSpeed != nil }
-        let pool = speedVerified.isEmpty ? verifiedCandidates : speedVerified
-
-        return pool.max { lhs, rhs in
+        let verifiedPool = nodes.filter(\.hasVerifiedThroughput)
+        guard !verifiedPool.isEmpty else { return nil }
+        return verifiedPool.max { lhs, rhs in
             compareScenarioPriority(lhs: lhs, rhs: rhs) == .orderedAscending
+        }
+    }
+
+    /// Highest Stage-0 connectivity candidate (unlock + target service RTT), used only as informational hint before download testing.
+    public var bestStage0Candidate: NodeResult? {
+        let alive = nodes.filter { $0.isAvailable && !$0.isTimedOut && $0.routeVerified != false }
+        guard !alive.isEmpty else { return nil }
+        return alive.max { lhs, rhs in
+            let lp = ScenarioScorer.stage0TriagePriority(lhs, profile: scenarioProfile)
+            let rp = ScenarioScorer.stage0TriagePriority(rhs, profile: scenarioProfile)
+            if abs(lp - rp) > 0.01 { return lp < rp }
+            return (lhs.delayMs ?? .infinity) > (rhs.delayMs ?? .infinity)
         }
     }
 
     public var currentBaselineNode: NodeResult? {
         guard !currentNodeName.isEmpty else { return nil }
         return nodes.first(where: {
-            $0.name == currentNodeName && ($0.medianSpeed != nil || $0.score(for: scenarioProfile) != nil)
+            $0.name == currentNodeName && $0.hasVerifiedThroughput
         })
     }
 
     public var medianLatency: Double? {
-        let values = nodes.compactMap(\.delayMs).filter { $0 > 0 }.sorted()
+        let values = nodes.compactMap(\.effectiveResponseMs).filter { $0 > 0 }.sorted()
         guard !values.isEmpty else { return nil }
         let middle = values.count / 2
         if values.count.isMultiple(of: 2) {
@@ -139,12 +147,10 @@ public final class AppModel: ObservableObject {
     private var previewEligibleCandidates: [NodeResult] {
         let scopePool: [NodeResult]
         switch testScope {
-        case .topByLatency:
+        case .topByLatency, .allAvailable:
             scopePool = nodes
         case .filteredTop:
-            scopePool = nodes.filter { searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(searchText) }
-        case .allAvailable:
-            scopePool = nodes
+            scopePool = nodes.filter { matchesSearch($0) }
         }
 
         let nonSkipped = scopePool.filter {
@@ -153,9 +159,9 @@ public final class AppModel: ObservableObject {
 
         let count: Int
         switch testScope {
-        case .topByLatency, .filteredTop:
+        case .topByLatency:
             count = min(nonSkipped.count, candidateLimit)
-        case .allAvailable:
+        case .filteredTop, .allAvailable:
             count = nonSkipped.count
         }
         var chosen = Array(nonSkipped.prefix(count))
@@ -178,7 +184,6 @@ public final class AppModel: ObservableObject {
         }.count
     }
 
-    /// Estimated physical MB using the 3-stage funnel (Stage 1 ~8 MB per candidate + Stage 2 for up to 3 finalists).
     public var estimatedMaxTrafficMB: Int {
         if case .singleNodeTest(let name) = confirmationAction,
            let node = nodes.first(where: { $0.name == name }) {
@@ -189,19 +194,17 @@ public final class AppModel: ObservableObject {
         }
         let candidates = previewEligibleCandidates
         guard !candidates.isEmpty else { return 0 }
+        let finalists = min(4, candidates.count)
         switch scenarioProfile {
-        case .aiProductivity:
-            return candidates.count * 6
         case .streaming:
-            let finalists = min(3, candidates.count)
-            return candidates.count * 8 + finalists * 44
+            return candidates.count * 18 + finalists * 24
+        case .aiProductivity:
+            return candidates.count * 14 + finalists * 14
         case .realtime:
-            let finalists = min(3, candidates.count)
-            return candidates.count * 6 + finalists * 24
+            return candidates.count * 15 + finalists * 18
         }
     }
 
-    /// Estimated subscription billed MB after applying each node's traffic multiplier.
     public var estimatedBilledTrafficMB: Int {
         if case .singleNodeTest(let name) = confirmationAction,
            let node = nodes.first(where: { $0.name == name }) {
@@ -216,40 +219,45 @@ public final class AppModel: ObservableObject {
         return Int((Double(estimatedMaxTrafficMB) * max(1.0, avgMultiplier)).rounded(.up))
     }
 
+    private func matchesSearch(_ node: NodeResult) -> Bool {
+        guard !searchText.isEmpty else { return true }
+        return node.name.localizedCaseInsensitiveContains(searchText)
+            || (node.metadata.regionCode?.localizedCaseInsensitiveContains(searchText) == true)
+    }
+
     public var filteredNodes: [NodeResult] {
-        let filtered = nodes.filter {
-            searchText.isEmpty
-                || $0.name.localizedCaseInsensitiveContains(searchText)
-                || ($0.metadata.regionCode?.localizedCaseInsensitiveContains(searchText) == true)
-        }
+        let filtered = nodes.filter { matchesSearch($0) }
         switch sortMode {
         case .scenarioScore:
             return filtered.sorted { lhs, rhs in
                 compareScenarioPriority(lhs: lhs, rhs: rhs) == .orderedDescending
             }
         case .speed:
-            return filtered.sorted {
-                if $0.medianSpeed != $1.medianSpeed {
-                    return ($0.medianSpeed ?? -1) > ($1.medianSpeed ?? -1)
-                }
-                return ($0.delayMs ?? .infinity) < ($1.delayMs ?? .infinity)
+            return filtered.sorted { lhs, rhs in
+                let ls = lhs.sustainedSpeed ?? -1
+                let rs = rhs.sustainedSpeed ?? -1
+                if abs(ls - rs) > 0.01 { return ls > rs }
+                let lp = lhs.parallelSpeed ?? -1
+                let rp = rhs.parallelSpeed ?? -1
+                if abs(lp - rp) > 0.01 { return lp > rp }
+                return (lhs.effectiveResponseMs ?? lhs.delayMs ?? .infinity) < (rhs.effectiveResponseMs ?? rhs.delayMs ?? .infinity)
             }
         case .latency:
             return filtered.sorted { lhs, rhs in
-                switch (lhs.latencyStatus, rhs.latencyStatus) {
-                case (.measured(let l), .measured(let r)):
-                    return l < r
-                case (.measured, _):
-                    return true
-                case (_, .measured):
-                    return false
-                case (.timeout, .untested):
-                    return true
-                case (.untested, .timeout):
-                    return false
-                default:
-                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                if lhs.isTimedOut != rhs.isTimedOut {
+                    return !lhs.isTimedOut
                 }
+                let lr = lhs.effectiveResponseMs ?? .infinity
+                let rr = rhs.effectiveResponseMs ?? .infinity
+                if lr != rr {
+                    return lr < rr
+                }
+                let ld = lhs.delayMs ?? .infinity
+                let rd = rhs.delayMs ?? .infinity
+                if ld != rd {
+                    return ld < rd
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
         case .stability:
             return filtered.sorted { lhs, rhs in
@@ -257,44 +265,62 @@ public final class AppModel: ObservableObject {
                     return lhs.isQualifiedForStabilitySort
                 }
                 if lhs.isQualifiedForStabilitySort && rhs.isQualifiedForStabilitySort {
-                    let lb = lhs.bufferbloatDeltaMs ?? 40.0
-                    let rb = rhs.bufferbloatDeltaMs ?? 40.0
-                    let ls = (lhs.spreadPercent ?? 0) + lb * 0.15
-                    let rs = (rhs.spreadPercent ?? 0) + rb * 0.15
+                    let lb = lhs.bufferbloatDeltaMs ?? 45.0
+                    let rb = rhs.bufferbloatDeltaMs ?? 45.0
+                    let lcv = (lhs.sparklineCV ?? 0.20) * 100.0
+                    let rcv = (rhs.sparklineCV ?? 0.20) * 100.0
+                    let ls = lcv + lb * 0.16
+                    let rs = rcv + rb * 0.16
                     if abs(ls - rs) > 0.5 { return ls < rs }
-                    let lj = lhs.jitterMs ?? .infinity
-                    let rj = rhs.jitterMs ?? .infinity
-                    if lj != rj { return lj < rj }
-                    return (lhs.medianSpeed ?? 0) > (rhs.medianSpeed ?? 0)
+                    return (lhs.sustainedSpeed ?? 0) > (rhs.sustainedSpeed ?? 0)
                 }
-                let ls = lhs.spreadPercent ?? .infinity
-                let rs = rhs.spreadPercent ?? .infinity
-                if ls != rs { return ls < rs }
-                return (lhs.delayMs ?? .infinity) < (rhs.delayMs ?? .infinity)
+                return (lhs.sustainedSpeed ?? -1) > (rhs.sustainedSpeed ?? -1)
             }
         }
     }
 
     private func compareScenarioPriority(lhs: NodeResult, rhs: NodeResult) -> ComparisonResult {
-        let ls = lhs.score(for: scenarioProfile) ?? -1
-        let rs = rhs.score(for: scenarioProfile) ?? -1
+        // 1. Nodes with verified data-plane throughput ALWAYS rank above unverified latency-only nodes.
+        if lhs.hasVerifiedThroughput != rhs.hasVerifiedThroughput {
+            return lhs.hasVerifiedThroughput ? .orderedDescending : .orderedAscending
+        }
 
-        // In streaming mode, if scores are within 2 points, prefer low-multiplier economy nodes.
-        if scenarioProfile == .streaming, ls >= 0, rs >= 0, abs(ls - rs) <= 2 {
-            if lhs.metadata.isLowMultiplier != rhs.metadata.isLowMultiplier {
-                return lhs.metadata.isLowMultiplier ? .orderedDescending : .orderedAscending
+        let ls = lhs.score(for: scenarioProfile)
+        let rs = rhs.score(for: scenarioProfile)
+
+        if let ls, let rs {
+            // In streaming mode, if verified scores are within 2 points, prefer low-multiplier economy nodes.
+            if scenarioProfile == .streaming, ls > 0, rs > 0, abs(ls - rs) <= 2 {
+                if lhs.metadata.isLowMultiplier != rhs.metadata.isLowMultiplier {
+                    return lhs.metadata.isLowMultiplier ? .orderedDescending : .orderedAscending
+                }
+            }
+            if ls != rs {
+                return ls < rs ? .orderedAscending : .orderedDescending
+            }
+            let lSpeed = lhs.sustainedSpeed ?? -1
+            let rSpeed = rhs.sustainedSpeed ?? -1
+            if abs(lSpeed - rSpeed) > 0.05 {
+                return lSpeed < rSpeed ? .orderedAscending : .orderedDescending
+            }
+            let lResp = lhs.effectiveResponseMs ?? .infinity
+            let rResp = rhs.effectiveResponseMs ?? .infinity
+            if lResp != rResp {
+                return lResp > rResp ? .orderedAscending : .orderedDescending
             }
         }
 
-        if ls != rs {
-            return ls < rs ? .orderedAscending : .orderedDescending
+        // 2. Among untested / Stage-0-only nodes, rank by service unlock & service probe RTT before failed/timed-out nodes.
+        let lFailed = (lhs.routeVerified == false || lhs.isTimedOut || lhs.errorMessage != nil)
+        let rFailed = (rhs.routeVerified == false || rhs.isTimedOut || rhs.errorMessage != nil)
+        if lFailed != rFailed {
+            return lFailed ? .orderedAscending : .orderedDescending
         }
 
-        // Tie-break by verified download speed, then lower latency.
-        let lSpeed = lhs.medianSpeed ?? -1
-        let rSpeed = rhs.medianSpeed ?? -1
-        if lSpeed != rSpeed {
-            return lSpeed < rSpeed ? .orderedAscending : .orderedDescending
+        let lTriage = ScenarioScorer.stage0TriagePriority(lhs, profile: scenarioProfile)
+        let rTriage = ScenarioScorer.stage0TriagePriority(rhs, profile: scenarioProfile)
+        if abs(lTriage - rTriage) > 0.05 {
+            return lTriage < rTriage ? .orderedAscending : .orderedDescending
         }
 
         let lDelay = lhs.delayMs ?? .infinity
@@ -308,9 +334,9 @@ public final class AppModel: ObservableObject {
     public var confirmationTitle: String {
         switch confirmationAction {
         case .smartTest:
-            return "开始「\(scenarioProfile.shortTitle)」漏斗优选？"
+            return "开始「\(scenarioProfile.shortTitle)」真实带宽与首包评测？"
         case .singleNodeTest(let name):
-            return "测速节点「\(name)」？"
+            return "单独实测「\(name)」？"
         case .switchNode:
             return "确认切换节点？"
         case nil:
@@ -320,7 +346,7 @@ public final class AppModel: ObservableObject {
 
     public var confirmationButtonTitle: String {
         switch confirmationAction {
-        case .smartTest, .singleNodeTest: return "开始测速"
+        case .smartTest, .singleNodeTest: return "开始实测"
         case .switchNode: return "确认切换"
         case nil: return "确定"
         }
@@ -330,23 +356,23 @@ public final class AppModel: ObservableObject {
         switch confirmationAction {
         case .smartTest:
             let skippedNote = protectedHighMultiplierCount > 0
-                ? "\n• 已自动保护 \(protectedHighMultiplierCount) 个高倍率节点（仅测零切流连通，跳过下载）"
+                ? "\n• 已自动保护跳过 \(protectedHighMultiplierCount) 个高倍率节点的下载阶段"
                 : ""
             return """
-            将按「\(scenarioProfile.rawValue)」执行三阶漏斗测速：
-            • Stage 0 零切流并发探测延迟、抖动与目标服务解锁状态
-            • Stage 1 极速摸底 + 首包内联路由校验，自动早停淘汰慢节点
-            • Stage 2 仅对决赛圈 Top 3 跑稳态与满载抗膨胀测试\(skippedNote)
+            将对 \(previewCandidateCount) 个候选节点执行「\(scenarioProfile.rawValue)」真实数据面评测：
+            • 测前自动自检分流链路（若测速源被直连将自动切换备用国际源）
+            • 逐节点测量 3.3s 稳态吞吐、真实 HTTPS 首包时间 (TTFB) 与突发掉速
+            • 对前 4 名决赛节点加测 4 路并发与满载抗膨胀\(skippedNote)
 
-            预计物理流量最多约 \(estimatedMaxTrafficMB) MB（折算倍率计费约 \(estimatedBilledTrafficMB) MB），测完自动恢复原节点。
+            预计物理流量最多约 \(estimatedMaxTrafficMB) MB（折算倍率计费约 \(estimatedBilledTrafficMB) MB），完成后自动恢复原节点。
             """
         case .singleNodeTest(let name):
             if let node = nodes.first(where: { $0.name == name }),
                settings.multiplierThreshold.shouldSkipAutoDownload(for: node.metadata.multiplier) {
                 let billed = Int((8.0 * node.metadata.multiplier).rounded(.up))
-                return "「\(name)」识别为 \(node.metadata.formattedMultiplierText) 高倍率节点，已启用 8 MB 封顶轻测保护：物理下载约 8 MB × \(node.metadata.formattedMultiplierText) = 预计扣除订阅流量约 \(billed) MB。完成后自动恢复原节点。"
+                return "「\(name)」识别为 \(node.metadata.formattedMultiplierText) 高倍率节点，已启用 8 MB 封顶保护：物理下载最多 8 MB × \(node.metadata.formattedMultiplierText) ≈ 预计扣除订阅流量 \(billed) MB。完成后自动恢复原节点。"
             }
-            return "将临时切换到「\(name)」执行内联路由验证、场景服务探测与「\(scenarioProfile.shortTitle)」带宽压测（预计最多 \(estimatedBilledTrafficMB) MB 计费流量），完成后自动恢复原节点。"
+            return "将临时切换到「\(name)」测量真实 HTTPS 首包响应、持续稳态带宽与并发抗膨胀（预计最多约 \(estimatedBilledTrafficMB) MB 计费流量），完成后自动恢复原节点。"
         case .switchNode(let name):
             return "将把当前出站组 \(activeGroupName) 切换到「\(name)」。"
         case nil:
@@ -396,8 +422,8 @@ public final class AppModel: ObservableObject {
             if let warning = directRuleWarning {
                 statusText = warning
             } else {
-                let highMultText = protectedHighMultiplierCount > 0 ? " · 已保护 \(protectedHighMultiplierCount) 个高倍率节点" : ""
-                statusText = "已连接 · \(nodes.count) 个节点 · 出站组 \(chosenGroup)\(highMultText)"
+                let highMultText = protectedHighMultiplierCount > 0 ? " · 已保护 \(protectedHighMultiplierCount) 个高倍节点" : ""
+                statusText = "已连接 · \(nodes.count) 个节点 · 分组 \(chosenGroup)\(highMultText)"
             }
         } catch {
             isConnected = false
@@ -420,22 +446,20 @@ public final class AppModel: ObservableObject {
         }
         if let group = activeGroup, group.leafCount == 0 && !group.subGroupNames.isEmpty {
             statusText = "分组「\(groupName)」仅包含子策略组（\(group.subGroupNames.joined(separator: "、"))），请切换至包含具体节点的分组"
-        } else if let group = activeGroup, group.isDedicatedSubGroup {
-            statusText = "已切换分流子组：\(groupName)（测速此组不会打断主网络）"
         } else {
-            statusText = "已切换测速组：\(groupName) · \(nodes.count) 个节点"
+            statusText = "已切换分组：\(groupName) · \(nodes.count) 个节点"
         }
     }
 
-    /// Starts smart funnel test directly unless estimated billed quota > 250 MB or user explicitly enabled always-confirm.
+    /// Starts benchmark directly unless estimated billed quota > 380 MB or user explicitly enabled always-confirm.
     public func triggerSmartTest() {
         guard isConnected, !nodes.isEmpty else {
-            errorMessage = "当前出站组没有可测速的节点，请先连接或切换到包含具体节点的分组"
+            errorMessage = "当前分组没有可测速的节点，请先连接或切换到包含具体节点的分组"
             showError = true
             return
         }
         confirmationAction = .smartTest
-        if settings.alwaysConfirmBeforeBatchTest || estimatedBilledTrafficMB > 250 {
+        if settings.alwaysConfirmBeforeBatchTest || estimatedBilledTrafficMB > 380 {
             showConfirmation = true
         } else {
             showConfirmation = false
@@ -445,7 +469,7 @@ public final class AppModel: ObservableObject {
 
     public func askForSmartTest() {
         guard isConnected, !nodes.isEmpty else {
-            errorMessage = "当前出站组没有可测速的节点，请先连接或切换到包含具体节点的分组"
+            errorMessage = "当前分组没有可测速的节点，请先连接或切换到包含具体节点的分组"
             showError = true
             return
         }
@@ -453,7 +477,6 @@ public final class AppModel: ObservableObject {
         showConfirmation = true
     }
 
-    /// Starts single node test directly unless the target is a protected high-multiplier node (which prompts with billed quota math).
     public func triggerSingleNodeTest(_ nodeName: String) {
         guard isConnected, !isLoading, !isTesting else { return }
         if let node = nodes.first(where: { $0.name == nodeName }),
@@ -471,7 +494,6 @@ public final class AppModel: ObservableObject {
         showConfirmation = true
     }
 
-    /// Non-blocking instant node switch with 1-click Undo banner.
     public func switchNodeInstant(_ nodeName: String) {
         guard !isLoading, !isTesting, nodeName != currentNodeName else { return }
         let previous = currentNodeName
@@ -537,7 +559,6 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// Zero-switch Stage 0 check: measures all delays + scenario service reachability & jitter without switching outbound node!
     public func startLatencyOnlyTask() {
         guard !isLoading, !isTesting else { return }
         stopRequested = false
@@ -554,10 +575,11 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// Zero-switch connectivity & service unlock sweep (does NOT assign overall recommendation scores without throughput).
     public func runLatencyOnly() async {
         guard !isLoading, !isTesting, let group = activeGroup else { return }
         isLoading = true
-        statusText = "零切流检测：正在探测 \(nodes.count) 个节点的延迟与「\(scenarioProfile.shortTitle)」可达性…"
+        statusText = "零切流初筛：正在并发探测 \(nodes.count) 个节点的连通性与「\(scenarioProfile.shortTitle)」服务真解锁…"
         defer {
             isLoading = false
             activeTask = nil
@@ -567,16 +589,15 @@ public final class AppModel: ObservableObject {
             let delays = try await client.testAllDelays(in: group.name, settings: settings)
             applyAllDelays(delays)
 
-            // Probe top 12 responsive nodes for jitter & scenario service unlock (OpenAI/Gemini/YT/TikTok...) with zero node switching!
-            let responsiveNames = nodes
-                .filter(\.isAvailable)
-                .sorted { ($0.delayMs ?? .infinity) < ($1.delayMs ?? .infinity) }
-                .prefix(12)
-                .map(\.name)
+            // Sample up to 20 responsive nodes stratified across all regions for service unlock & real service RTT!
+            let aliveNodes = nodes.filter(\.isAvailable)
+            let diverseTargets = BenchmarkRunner.stratifiedSample(from: aliveNodes, limit: 20) { node in
+                -(node.delayMs ?? 9999.0)
+            }.map(\.name)
 
-            if !responsiveNames.isEmpty {
+            if !diverseTargets.isEmpty {
                 try await BenchmarkRunner.runStage0Probes(
-                    nodeNames: Array(responsiveNames),
+                    nodeNames: diverseTargets,
                     profile: scenarioProfile,
                     initialDelays: delays,
                     client: client,
@@ -589,22 +610,23 @@ public final class AppModel: ObservableObject {
             }
 
             saveResultsCache(for: group.name)
-            statusText = "零切流检测完成 · 可用 \(availableCount)/\(nodes.count) · 已更新「\(scenarioProfile.shortTitle)」连通评分"
+            let topHint = bestStage0Candidate.map { " · 解锁响应最快：\($0.name)" } ?? ""
+            statusText = "连通与解锁初筛完成（可用 \(availableCount)/\(nodes.count)\(topHint)）· 点击「开始测速」实测真实带宽"
         } catch is CancellationError {
-            statusText = "已取消连通检测"
+            statusText = "已取消连通初筛"
         } catch {
             errorMessage = error.localizedDescription
             showError = true
-            statusText = "延迟与连通测试失败"
+            statusText = "连通与解锁探测失败"
         }
     }
 
     public func runSmartTest(singleTargetNode: String? = nil) async {
         guard !isLoading, !isTesting, let group = activeGroup else { return }
 
-        let target: SpeedTarget
+        let configuredTarget: SpeedTarget
         do {
-            target = try SpeedTarget.resolve(preset: settings.speedPreset, customURL: settings.customSpeedURL)
+            configuredTarget = try SpeedTarget.resolve(preset: settings.speedPreset, customURL: settings.customSpeedURL)
         } catch {
             errorMessage = error.localizedDescription
             showError = true
@@ -618,14 +640,14 @@ public final class AppModel: ObservableObject {
         }
 
         if coreMode == "rule" && group.name == "GLOBAL" {
-            errorMessage = "当前 Clash 处于 RULE 模式，切换 GLOBAL 分组里的节点不会改变实际出站路由，导致下载测速无法校验通过。\n\n请在左上角切换为你实际使用的代理分组（如节点选择/Proxy），或者先把 Clash 切换为 Global 模式后再测速。"
+            errorMessage = "当前 Clash 处于 RULE 模式，切换 GLOBAL 分组里的节点不会改变实际出站路由。\n\n请在左上角切换为你实际使用的代理分组（如节点选择/Proxy），或者先把 Clash 切换为 Global 模式后再测速。"
             showError = true
             return
         }
 
         isTesting = true
         stopRequested = false
-        progress = 0
+        progress = 0.02
         liveSpeedMBps = nil
         undoSwitchState = nil
 
@@ -633,7 +655,7 @@ public final class AppModel: ObservableObject {
             isTesting = false
             progress = 0
             liveSpeedMBps = nil
-            pendingRestoration = nil
+            pendingRestorations = []
             activeTask = nil
         }
 
@@ -641,21 +663,41 @@ public final class AppModel: ObservableObject {
         let profile = scenarioProfile
 
         do {
-            let originalNode = try await client.currentSelection(group: group.name, settings: settings)
-            updateGroupSelection(originalNode)
+            let originalSelectedInActiveGroup = try await client.currentSelection(group: group.name, settings: settings)
+            updateGroupSelection(originalSelectedInActiveGroup, in: group.name)
 
+            // MARK: Pre-flight Route & Carrier Group Self-Check
+            statusText = "测前链路自检：正在核对分流规则与实际代理出口…"
+            let preflight = try await prepareEffectiveTargetAndCarrier(
+                requestedTarget: configuredTarget,
+                selectedGroup: group,
+                originalInSelectedGroup: originalSelectedInActiveGroup
+            )
+            let effectiveTarget = preflight.target
+            let driverGroupName = preflight.driverGroupName
+            var expectedDriverSelection = preflight.initialDriverSelection
+            pendingRestorations = preflight.restorations
+
+            // MARK: Stage 0 — Alive + Diverse Region Service Unlock Triage
             let downloadCandidates: [NodeResult]
             var singleHighMultiplierLightCap = false
 
             if let singleTargetNode {
                 guard let single = nodes.first(where: { $0.name == singleTargetNode }) else {
+                    await restoreAllPendingGroupsAsync()
                     statusText = "找不到目标节点 \(singleTargetNode)"
+                    return
+                }
+                if let allowedMembers = preflight.allowedDriverMembers, !allowedMembers.contains(singleTargetNode) {
+                    await restoreAllPendingGroupsAsync()
+                    errorMessage = "当前测速源流量经过主分组「\(driverGroupName)」，但该主分组不包含节点「\(singleTargetNode)」。请先在 Clash 中将主分组指向「\(group.name)」后再测速。"
+                    showError = true
                     return
                 }
                 resetSpeedFields(for: singleTargetNode)
                 singleHighMultiplierLightCap = settings.multiplierThreshold.shouldSkipAutoDownload(for: single.metadata.multiplier)
 
-                statusText = "Stage 0：零切流探测 \(singleTargetNode) 连通与抖动…"
+                statusText = "Stage 0：探测 \(singleTargetNode) 服务解锁与响应耗时…"
                 try await BenchmarkRunner.runStage0Probes(
                     nodeNames: [singleTargetNode],
                     profile: profile,
@@ -666,21 +708,26 @@ public final class AppModel: ObservableObject {
                         self?.applyStage0Outcome(outcome)
                     }
                 }
-                progress = 0.20
+                progress = 0.16
                 downloadCandidates = [nodes.first(where: { $0.name == singleTargetNode }) ?? single]
             } else {
-                statusText = "Stage 0：零切流筛查全部 \(nodes.count) 个节点延迟…"
+                statusText = "Stage 0：并发筛查 \(nodes.count) 个节点基础连通性…"
                 let delays = try await client.testAllDelays(in: group.name, settings: settings)
-                applyAllDelays(delays, resetSpeedFields: true)
-                progress = 0.12
+                let resetAll = (testScope != .filteredTop || searchText.isEmpty)
+                applyAllDelays(delays, resetSpeedFields: resetAll)
+                progress = 0.10
 
-                let prePool = selectPreStage0Pool(originalNode: originalNode)
+                let prePool = selectPreStage0Pool(
+                    originalNode: originalSelectedInActiveGroup,
+                    allowedNames: preflight.allowedDriverMembers
+                )
                 guard !prePool.isEmpty else {
+                    await restoreAllPendingGroupsAsync()
                     statusText = "没有找到可用节点，请检查订阅、筛选条件或网络"
                     return
                 }
 
-                statusText = "Stage 0：并发验证 \(prePool.count) 个候选节点的「\(profile.shortTitle)」服务解锁与抖动…"
+                statusText = "Stage 0：跨地区并发验证 \(prePool.count) 个候选节点的「\(profile.shortTitle)」真解锁与响应…"
                 var completedStage0 = 0
                 let totalPre = prePool.count
                 try await BenchmarkRunner.runStage0Probes(
@@ -694,92 +741,93 @@ public final class AppModel: ObservableObject {
                         guard let self else { return }
                         self.applyStage0Outcome(outcome)
                         completedStage0 += 1
-                        self.progress = 0.12 + 0.18 * (Double(completedStage0) / Double(max(1, totalPre)))
+                        self.progress = 0.10 + 0.16 * (Double(completedStage0) / Double(max(1, totalPre)))
                     }
                 }
 
-                downloadCandidates = selectDownloadCandidates(originalNode: originalNode)
+                downloadCandidates = selectDownloadCandidates(
+                    originalNode: originalSelectedInActiveGroup,
+                    allowedNames: preflight.allowedDriverMembers
+                )
                 if downloadCandidates.isEmpty {
+                    await restoreAllPendingGroupsAsync()
                     let now = Date()
                     lastTestedAt = now
                     saveResultsCache(for: group.name, testedAt: now)
-                    statusText = "Stage 0 完成 · 候选节点均为高倍率已自动跳过下载，可右键单节点轻测"
+                    statusText = "连通探测完成 · 候选节点均为高倍率已自动保护跳过下载，可点击行右侧单测"
                     return
                 }
             }
 
-            // Track expected active selection so we only switch once per candidate (`Original -> C1 -> C2 -> Original`),
-            // cutting network switches in half while immediately catching any external user change!
-            var expectedSelection = originalNode
-            pendingRestoration = (group: group.name, originalNode: originalNode)
+            // If pre-flight bridged an outer parent group -> selectedGroup, apply that bridge right before Stage 1 begins.
+            if let bridge = preflight.parentBridge {
+                try await client.selectNode(bridge.targetSubGroup, in: bridge.parentGroup, settings: settings)
+                updateGroupSelection(bridge.targetSubGroup, in: bridge.parentGroup)
+                try await Task.sleep(nanoseconds: 180_000_000)
+            }
 
-            // MARK: Stage 1 — Fast 1.5s Burst + Inline Route Verification
+            // MARK: Stage 1 — Sustained 3.3s Single-Stream Benchmark + Zero-Race Route Verification
             var stage1Survivors: [(name: String, sample: DownloadSample)] = []
             var firstStage1Error: String?
-            let stage1Span = (profile == .aiProductivity || singleHighMultiplierLightCap) ? 0.70 : 0.35
+            var failedCandidateCount = 0
+            let stage1Span = singleHighMultiplierLightCap ? 0.72 : 0.46
 
             for (index, candidate) in downloadCandidates.enumerated() {
                 if stopRequested || Task.isCancelled { break }
 
-                let observedBefore = try await client.currentSelection(group: group.name, settings: settings)
-                if observedBefore != expectedSelection {
+                let observedBefore = try await client.currentSelection(group: driverGroupName, settings: settings)
+                if observedBefore != expectedDriverSelection {
                     stopRequested = true
                     stopMessage = "检测到你在 Clash 中手动切换了节点，已停止测速并保留你的选择"
-                    updateGroupSelection(observedBefore)
-                    pendingRestoration = nil
+                    updateGroupSelection(observedBefore, in: driverGroupName)
+                    pendingRestorations.removeAll { $0.group == driverGroupName }
                     break
                 }
 
-                progress = 0.30 + stage1Span * (Double(index) / Double(downloadCandidates.count))
-                statusText = "Stage 1 极速摸底 (\(index + 1)/\(downloadCandidates.count)) · \(candidate.name)"
+                progress = 0.26 + stage1Span * (Double(index) / Double(downloadCandidates.count))
+                statusText = "稳态带宽与首包实测 (\(index + 1)/\(downloadCandidates.count)) · \(candidate.name)"
 
                 do {
-                    if candidate.name != expectedSelection {
-                        try await client.selectNode(candidate.name, in: group.name, settings: settings)
-                        expectedSelection = candidate.name
-                        updateGroupSelection(candidate.name)
-                        try await Task.sleep(nanoseconds: 220_000_000)
+                    if candidate.name != expectedDriverSelection {
+                        try await client.selectNode(candidate.name, in: driverGroupName, settings: settings)
+                        expectedDriverSelection = candidate.name
+                        updateGroupSelection(candidate.name, in: driverGroupName)
+                        try await Task.sleep(nanoseconds: 180_000_000)
                     }
 
-                    let confirmed = try await client.currentSelection(group: group.name, settings: settings)
+                    let confirmed = try await client.currentSelection(group: driverGroupName, settings: settings)
                     guard confirmed == candidate.name else {
-                        throw MihomoError.invalidResponse("节点切换后，Mihomo 返回的当前节点与候选节点不一致")
+                        throw MihomoError.invalidResponse("切换节点后，Mihomo 当前生效选择与目标不一致")
                     }
 
-                    let burstMaxBytes: Int
-                    if singleHighMultiplierLightCap {
-                        burstMaxBytes = 8_000_000
-                    } else if profile == .aiProductivity {
-                        burstMaxBytes = 6_000_000
-                    } else {
-                        burstMaxBytes = 9_000_000
-                    }
+                    let transferDuration = singleHighMultiplierLightCap ? 2.0 : 3.3
+                    let transferMaxBytes = singleHighMultiplierLightCap ? 8_000_000 : 36_000_000
 
                     let burst = try await client.fastBurstTest(
                         nodeName: candidate.name,
                         throughProxy: proxyAddress,
-                        target: target,
-                        durationSeconds: 1.5,
-                        maxBytes: burstMaxBytes,
+                        target: effectiveTarget,
+                        durationSeconds: transferDuration,
+                        maxBytes: transferMaxBytes,
                         settings: settings
                     ) { [weak self] bytesPerSec in
                         Task { @MainActor [weak self] in
                             guard let self, self.isTesting else { return }
                             self.liveSpeedMBps = bytesPerSec.map { $0 / 1_000_000 }
                             let rateSuffix = bytesPerSec.map { String(format: " · %.1f MB/s", $0 / 1_000_000) } ?? ""
-                            self.statusText = "Stage 1 摸底与路由验真 (\(index + 1)/\(downloadCandidates.count)) · \(candidate.name)\(rateSuffix)"
+                            self.statusText = "稳态带宽与首包实测 (\(index + 1)/\(downloadCandidates.count)) · \(candidate.name)\(rateSuffix)"
                         }
                     }
 
-                    let observedAfter = try await client.currentSelection(group: group.name, settings: settings)
+                    let observedAfter = try await client.currentSelection(group: driverGroupName, settings: settings)
                     guard observedAfter == candidate.name else {
                         stopRequested = true
                         stopMessage = "测速期间检测到外部切换节点，已丢弃当前污染样本并保留你的选择"
-                        updateGroupSelection(observedAfter)
+                        updateGroupSelection(observedAfter, in: driverGroupName)
                         updateNode(candidate.name) {
                             $0.errorMessage = "测速期间检测到外部切节点，已放弃记录"
                         }
-                        pendingRestoration = nil
+                        pendingRestorations.removeAll { $0.group == driverGroupName }
                         break
                     }
 
@@ -790,12 +838,21 @@ public final class AppModel: ObservableObject {
                         $0.pilotSpeed = burst.sample.megabytesPerSecond
                         $0.speedSamples = [burst.sample.megabytesPerSecond]
                         $0.ttfbMs = burst.sample.ttfbMs
+                        $0.peakBurstSpeed = burst.sample.peakEarlyMBps
+                        $0.tailSteadySpeed = burst.sample.tailSteadyMBps
+                        $0.isBurstThrottled = burst.sample.isBurstThrottled
                         $0.throughputSparkline = burst.sample.sparklineMBps
                         $0.bytesDownloaded = burst.sample.bytes
                         $0.funnelStageReached = 1
                         $0.errorMessage = nil
                         if singleHighMultiplierLightCap {
-                            $0.warningMessage = "已启用高倍率 8 MB 封顶保护轻测"
+                            $0.warningMessage = "已启用高倍率 8 MB 封顶保护测速"
+                        } else if burst.sample.isBurstThrottled,
+                                  let peak = burst.sample.peakEarlyMBps,
+                                  let tail = burst.sample.tailSteadyMBps {
+                            $0.warningMessage = String(format: "检测到突发限速掉速：前段峰值 %.1f MB/s，后段稳态掉至 %.1f MB/s", peak, tail)
+                        } else {
+                            $0.warningMessage = nil
                         }
                         $0.lastTestedAt = Date()
                     }
@@ -805,6 +862,7 @@ public final class AppModel: ObservableObject {
                     stopMessage = stopMessage ?? "已手动停止测速，正在恢复原节点"
                     break
                 } catch {
+                    failedCandidateCount += 1
                     if firstStage1Error == nil {
                         firstStage1Error = error.localizedDescription
                     }
@@ -821,47 +879,46 @@ public final class AppModel: ObservableObject {
                 liveSpeedMBps = nil
             }
 
-            // MARK: Stage 2 — Finalist Steady-State & Bufferbloat Pressure Test
+            // MARK: Stage 2 — Top-4 Finalists 4-Way Concurrency & Bufferbloat Pressure Test (All 3 Scenarios!)
             let shouldRunStage2 = !stopRequested
                 && !Task.isCancelled
                 && !singleHighMultiplierLightCap
-                && profile != .aiProductivity
                 && !stage1Survivors.isEmpty
 
             if shouldRunStage2 {
                 let finalists = pickStage2Finalists(
                     survivors: stage1Survivors,
-                    originalNode: originalNode,
+                    originalNode: originalSelectedInActiveGroup,
                     isSingleTarget: singleTargetNode != nil
                 )
 
                 for (fIdx, finalist) in finalists.enumerated() {
                     if stopRequested || Task.isCancelled { break }
 
-                    let observedBefore = try await client.currentSelection(group: group.name, settings: settings)
-                    if observedBefore != expectedSelection {
+                    let observedBefore = try await client.currentSelection(group: driverGroupName, settings: settings)
+                    if observedBefore != expectedDriverSelection {
                         stopRequested = true
                         stopMessage = "检测到你在 Clash 中手动切换了节点，已停止测速并保留你的选择"
-                        updateGroupSelection(observedBefore)
-                        pendingRestoration = nil
+                        updateGroupSelection(observedBefore, in: driverGroupName)
+                        pendingRestorations.removeAll { $0.group == driverGroupName }
                         break
                     }
 
-                    progress = 0.65 + 0.33 * (Double(fIdx) / Double(max(1, finalists.count)))
-                    statusText = "Stage 2 决赛圈稳态压测 (\(fIdx + 1)/\(finalists.count)) · \(finalist.name)"
+                    progress = 0.72 + 0.26 * (Double(fIdx) / Double(max(1, finalists.count)))
+                    statusText = "决赛圈 4 路并发与满载抗膨胀 (\(fIdx + 1)/\(finalists.count)) · \(finalist.name)"
 
                     do {
-                        if finalist.name != expectedSelection {
-                            try await client.selectNode(finalist.name, in: group.name, settings: settings)
-                            expectedSelection = finalist.name
-                            updateGroupSelection(finalist.name)
-                            try await Task.sleep(nanoseconds: 220_000_000)
+                        if finalist.name != expectedDriverSelection {
+                            try await client.selectNode(finalist.name, in: driverGroupName, settings: settings)
+                            expectedDriverSelection = finalist.name
+                            updateGroupSelection(finalist.name, in: driverGroupName)
+                            try await Task.sleep(nanoseconds: 180_000_000)
                         }
 
                         let speed = try await client.adaptiveSpeedTest(
                             nodeName: finalist.name,
                             throughProxy: proxyAddress,
-                            target: target,
+                            target: effectiveTarget,
                             pilotHint: finalist.sample,
                             profile: profile,
                             settings: settings
@@ -870,27 +927,29 @@ public final class AppModel: ObservableObject {
                                 guard let self, self.isTesting else { return }
                                 self.liveSpeedMBps = bytesPerSec.map { $0 / 1_000_000 }
                                 let rateSuffix = bytesPerSec.map { String(format: " · %.1f MB/s", $0 / 1_000_000) } ?? ""
-                                self.statusText = "Stage 2 \(phase) (\(fIdx + 1)/\(finalists.count)) · \(finalist.name)\(rateSuffix)"
+                                self.statusText = "\(phase) (\(fIdx + 1)/\(finalists.count)) · \(finalist.name)\(rateSuffix)"
                             }
                         }
 
-                        let postSpeedSelection = try await client.currentSelection(group: group.name, settings: settings)
+                        let postSpeedSelection = try await client.currentSelection(group: driverGroupName, settings: settings)
                         guard postSpeedSelection == finalist.name else {
                             stopRequested = true
                             stopMessage = "测速期间检测到外部切换节点，已丢弃当前污染样本并保留你的选择"
-                            updateGroupSelection(postSpeedSelection)
+                            updateGroupSelection(postSpeedSelection, in: driverGroupName)
                             updateNode(finalist.name) {
                                 $0.speedSamples = []
                                 $0.parallelSpeed = nil
                                 $0.pilotSpeed = nil
                                 $0.errorMessage = "测速期间检测到外部切节点，已放弃记录"
                             }
-                            pendingRestoration = nil
+                            pendingRestorations.removeAll { $0.group == driverGroupName }
                             break
                         }
 
                         updateNode(finalist.name) {
-                            $0.speedSamples = speed.sampleSpeeds
+                            if !speed.sampleSpeeds.isEmpty {
+                                $0.speedSamples = speed.sampleSpeeds
+                            }
                             $0.parallelSpeed = speed.parallelSpeed
                             $0.loadedDelayMs = speed.loadedDelayMs
                             $0.adaptiveBytes = speed.adaptiveBytes
@@ -899,7 +958,9 @@ public final class AppModel: ObservableObject {
                                 $0.throughputSparkline = speed.sparklineMBps
                             }
                             $0.funnelStageReached = 2
-                            $0.warningMessage = speed.parallelError
+                            if let pErr = speed.parallelError, $0.warningMessage == nil {
+                                $0.warningMessage = pErr
+                            }
                             $0.lastTestedAt = Date()
                         }
                     } catch is CancellationError {
@@ -908,7 +969,9 @@ public final class AppModel: ObservableObject {
                         break
                     } catch {
                         updateNode(finalist.name) {
-                            $0.warningMessage = "决赛圈附加压测未完成：\(error.localizedDescription)"
+                            if $0.warningMessage == nil {
+                                $0.warningMessage = "并发附加压测未完成：\(error.localizedDescription)"
+                            }
                             $0.lastTestedAt = Date()
                         }
                     }
@@ -916,23 +979,20 @@ public final class AppModel: ObservableObject {
                 }
             }
 
-            // Record historical scores for tested nodes
             for candidate in downloadCandidates {
                 updateNode(candidate.name) { node in
-                    if node.errorMessage == nil, let sc = node.score(for: profile) {
+                    if node.hasVerifiedThroughput, let sc = node.score(for: profile) {
                         node.recordHistoricalScore(sc)
                     }
                 }
             }
 
-            // Restore original node if pendingRestoration is still active
-            if pendingRestoration != nil {
-                let restoreOutcome = await restoreOriginalNodeIfNotExternallyChanged(
-                    group: group.name,
-                    expectedCurrent: expectedSelection,
-                    originalNode: originalNode
+            if !pendingRestorations.isEmpty {
+                let restoreOutcome = await restorePendingGroupsCheckingExternalChange(
+                    driverGroup: driverGroupName,
+                    expectedDriverCurrent: expectedDriverSelection
                 )
-                pendingRestoration = nil
+                pendingRestorations = []
                 switch restoreOutcome {
                 case .restored:
                     break
@@ -954,43 +1014,49 @@ public final class AppModel: ObservableObject {
                 statusText = stopMessage ?? "测速已停止 · 已恢复原节点"
             } else if stage1Survivors.isEmpty {
                 let reason = firstStage1Error ?? "测速流量未经过目标节点，请检查左上角所选分组是否为当前生效的出站组"
-                statusText = "下载测速未获取有效数据：\(reason)"
-                errorMessage = "未能测出下载速度（已恢复原节点）。\n\n原因：\(reason)"
+                statusText = "未能获取真实下载速度：\(reason)"
+                errorMessage = "未能测出真实下载速度（已恢复原节点）。\n\n原因：\(reason)"
                 showError = true
             } else if let singleTargetNode {
-                statusText = "单节点测速完成 · \(singleTargetNode) · 已恢复原节点"
+                let measured = nodes.first(where: { $0.name == singleTargetNode })?.sustainedSpeed.map { String(format: " · 稳态 %.1f MB/s", $0) } ?? ""
+                statusText = "单节点实测完成 · \(singleTargetNode)\(measured) · 已恢复原节点"
             } else {
                 let bestSummary = bestNode.flatMap { b in
-                    b.score(for: profile).map { "最佳推荐 \(b.name) (\($0) 分)" }
-                } ?? "路由通过 \(testedSpeedCount) 个"
-                statusText = "「\(profile.shortTitle)」漏斗优选完成 · \(bestSummary) · 已恢复原节点"
+                    let sp = b.sustainedSpeed.map { String(format: "%.1f MB/s", $0) } ?? ""
+                    return b.score(for: profile).map { "推荐 \(b.name) (\($0)分 · \(sp))" }
+                } ?? "实测通过 \(stage1Survivors.count) 个"
+                let failNote = failedCandidateCount > 0 ? "（\(failedCandidateCount) 个异常已标出）" : ""
+                statusText = "「\(profile.shortTitle)」实测完成 · \(bestSummary)\(failNote) · 已恢复原节点"
             }
         } catch is CancellationError {
-            await forceRestorePendingNodeAsync()
+            await restoreAllPendingGroupsAsync()
             statusText = stopMessage ?? "测速已取消 · 已恢复原节点"
         } catch {
-            await forceRestorePendingNodeAsync()
+            await restoreAllPendingGroupsAsync()
             errorMessage = error.localizedDescription
             showError = true
-            statusText = "智能测速失败"
+            statusText = "测速未完成：\(error.localizedDescription)"
         }
     }
 
     public func requestStop() {
         stopRequested = true
-        statusText = "正在停止：立即终止请求并恢复原节点…"
+        statusText = "正在停止：立即中断传输并恢复原节点…"
         activeTask?.cancel()
     }
 
     public func makeTerminationRestorer() -> (@Sendable () -> Void)? {
         stopRequested = true
         activeTask?.cancel()
-        guard let pending = pendingRestoration else { return nil }
-        pendingRestoration = nil
+        guard !pendingRestorations.isEmpty else { return nil }
+        let items = pendingRestorations.reversed()
+        pendingRestorations = []
         let client = self.client
         let settings = self.settings
         return {
-            try? client.restoreNodeSync(pending.originalNode, in: pending.group, settings: settings)
+            for item in items {
+                try? client.restoreNodeSync(item.originalNode, in: item.group, settings: settings)
+            }
         }
     }
 
@@ -999,7 +1065,7 @@ public final class AppModel: ObservableObject {
         guard let group = activeGroup else { return false }
         do {
             try await client.selectNode(name, in: group.name, settings: settings)
-            updateGroupSelection(name)
+            updateGroupSelection(name, in: group.name)
             statusText = "已切换到 \(name)"
             return true
         } catch {
@@ -1028,7 +1094,116 @@ public final class AppModel: ObservableObject {
         )
     }
 
-    // MARK: - Funnel Selection Helpers
+    // MARK: - Pre-Flight Routing & Sub-Group Carrier Alignment
+
+    private struct PreflightPlan {
+        let target: SpeedTarget
+        let driverGroupName: String
+        let initialDriverSelection: String
+        let parentBridge: (parentGroup: String, targetSubGroup: String)?
+        let allowedDriverMembers: Set<String>?
+        let restorations: [(group: String, originalNode: String)]
+    }
+
+    private func prepareEffectiveTargetAndCarrier(
+        requestedTarget: SpeedTarget,
+        selectedGroup: ProxyGroup,
+        originalInSelectedGroup: String
+    ) async throws -> PreflightPlan {
+        var workingTarget = requestedTarget
+        var observation = try await client.observeCurrentRoute(
+            through: proxyAddress,
+            target: workingTarget,
+            settings: settings
+        )
+
+        // 1. Auto-fallback if current speed target is intercepted by a `DIRECT` or `REJECT` rule in RULE mode.
+        if let obs = observation, obs.isDirectOrReject {
+            var foundProxyTarget: (SpeedTarget, ActiveRouteObservation)?
+            for candidateTarget in requestedTarget.fallbackCandidates {
+                if let altObs = try await client.observeCurrentRoute(
+                    through: proxyAddress,
+                    target: candidateTarget,
+                    settings: settings
+                ), !altObs.isDirectOrReject {
+                    foundProxyTarget = (candidateTarget, altObs)
+                    break
+                }
+            }
+
+            if let (altTarget, altObs) = foundProxyTarget {
+                workingTarget = altTarget
+                observation = altObs
+                directRuleWarning = "当前规则（\(obs.rule)）将 \(requestedTarget.preset.rawValue) 直连，已自动切换至 \(altTarget.preset.rawValue) 测量真实代理速度。"
+            } else {
+                throw MihomoError.commandFailed(
+                    "当前 Clash 分流规则（\(obs.rule)）将测速域名直接导向了 DIRECT/REJECT，未经过代理节点。请检查规则集或临时切换至 Global 模式。"
+                )
+            }
+        }
+
+        // 2. If route observation wasn't supported/needed or already passes through `selectedGroup`, drive `selectedGroup` directly.
+        guard let obs = observation, !obs.chains.contains(selectedGroup.name) else {
+            return PreflightPlan(
+                target: workingTarget,
+                driverGroupName: selectedGroup.name,
+                initialDriverSelection: originalInSelectedGroup,
+                parentBridge: nil,
+                allowedDriverMembers: nil,
+                restorations: [(group: selectedGroup.name, originalNode: originalInSelectedGroup)]
+            )
+        }
+
+        // 3. `selectedGroup` is currently shadowed (e.g. outer group points to `自动选择`, or user selected a dedicated sub-group like `OpenAI`).
+        // Find the outermost controllable `Selector` group on `workingTarget`'s active chain.
+        let carrierGroup = obs.chains.reversed().compactMap { chainItem in
+            groups.first(where: { $0.name == chainItem })
+        }.first
+
+        guard let carrier = carrierGroup else {
+            throw MihomoError.commandFailed(
+                "测速流量当前命中规则「\(obs.rule) → \(obs.chains.joined(separator: " → "))」，不受可手动切换的 Selector 策略组控制。"
+            )
+        }
+
+        let carrierOriginal = try await client.currentSelection(group: carrier.name, settings: settings)
+        updateGroupSelection(carrierOriginal, in: carrier.name)
+
+        // Case 3A: Outer carrier group contains `selectedGroup` as a sub-group (e.g. `节点选择` -> `香港节点`).
+        if carrier.members.contains(selectedGroup.name) {
+            return PreflightPlan(
+                target: workingTarget,
+                driverGroupName: selectedGroup.name,
+                initialDriverSelection: originalInSelectedGroup,
+                parentBridge: (parentGroup: carrier.name, targetSubGroup: selectedGroup.name),
+                allowedDriverMembers: nil,
+                restorations: [
+                    (group: carrier.name, originalNode: carrierOriginal),
+                    (group: selectedGroup.name, originalNode: originalInSelectedGroup)
+                ]
+            )
+        }
+
+        // Case 3B: Dedicated sub-group (e.g. `OpenAI` / `流媒体`) whose leaf nodes also exist in `carrier` (`节点选择`).
+        let carrierMemberSet = Set(carrier.members)
+        let sharedLeaves = nodes.filter { carrierMemberSet.contains($0.name) }
+        if !sharedLeaves.isEmpty {
+            return PreflightPlan(
+                target: workingTarget,
+                driverGroupName: carrier.name,
+                initialDriverSelection: carrierOriginal,
+                parentBridge: nil,
+                allowedDriverMembers: carrierMemberSet,
+                restorations: [(group: carrier.name, originalNode: carrierOriginal)]
+            )
+        }
+
+        throw MihomoError.commandFailed(
+            "当前测速流量固定经过「\(carrier.name)」，与所选分组「\(selectedGroup.name)」无共同节点；请先切换到「\(carrier.name)」测速。"
+        )
+    }
+
+    // MARK: - Stratified Funnel Selection Helpers
 
     private func applyStage0Outcome(_ outcome: Stage0NodeOutcome) {
         updateNode(outcome.nodeName) { node in
@@ -1046,82 +1221,76 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func selectPreStage0Pool(originalNode: String) -> [NodeResult] {
-        let available = nodes.filter(\.isAvailable)
-        let matching: [NodeResult]
+    private func selectPreStage0Pool(
+        originalNode: String,
+        allowedNames: Set<String>?
+    ) -> [NodeResult] {
+        let available = nodes.filter {
+            $0.isAvailable && (allowedNames?.contains($0.name) ?? true)
+        }
         switch testScope {
-        case .topByLatency:
-            matching = available
-        case .filteredTop:
-            matching = available.filter {
-                searchText.isEmpty
-                    || $0.name.localizedCaseInsensitiveContains(searchText)
-                    || ($0.metadata.regionCode?.localizedCaseInsensitiveContains(searchText) == true)
-            }
         case .allAvailable:
-            return available.sorted { ($0.delayMs ?? .infinity) < ($1.delayMs ?? .infinity) }
+            return available
+        case .filteredTop:
+            return available.filter { matchesSearch($0) }
+        case .topByLatency:
+            // Screen a broad stratified multi-region pool (2x candidateLimit, min 18) with zero switching!
+            let stage0Cap = min(available.count, max(18, candidateLimit * 2))
+            var pool = BenchmarkRunner.stratifiedSample(from: available, limit: stage0Cap) { node in
+                let multBonus = settings.multiplierThreshold.shouldSkipAutoDownload(for: node.metadata.multiplier) ? -5000.0 : 0.0
+                return multBonus - (node.delayMs ?? 9999.0)
+            }
+            if includeCurrentNodeBaseline,
+               !originalNode.isEmpty,
+               !pool.contains(where: { $0.name == originalNode }),
+               let current = available.first(where: { $0.name == originalNode }) {
+                pool.append(current)
+            }
+            return pool
         }
-
-        // Screen slightly wider in Stage 0 (1.5x candidateLimit, min 8) because Stage 0 is zero-switch and catches high-multiplier / blocked nodes!
-        let stage0Cap = max(candidateLimit + 3, min(available.count, Int(Double(candidateLimit) * 1.6)))
-        var pool = Array(
-            matching
-                .sorted { ($0.delayMs ?? .infinity) < ($1.delayMs ?? .infinity) }
-                .prefix(stage0Cap)
-        )
-        if includeCurrentNodeBaseline,
-           !originalNode.isEmpty,
-           !pool.contains(where: { $0.name == originalNode }),
-           let current = available.first(where: { $0.name == originalNode }) {
-            pool.append(current)
-        }
-        return pool
     }
 
-    private func selectDownloadCandidates(originalNode: String) -> [NodeResult] {
-        var available: [NodeResult] = []
+    private func selectDownloadCandidates(
+        originalNode: String,
+        allowedNames: Set<String>?
+    ) -> [NodeResult] {
+        var eligible: [NodeResult] = []
         for idx in nodes.indices where nodes[idx].isAvailable {
+            if let allowedNames, !allowedNames.contains(nodes[idx].name) {
+                continue
+            }
             let mult = nodes[idx].metadata.multiplier
             if settings.multiplierThreshold.shouldSkipAutoDownload(for: mult) {
                 nodes[idx].skippedDownloadDueToMultiplier = true
             } else {
                 nodes[idx].skippedDownloadDueToMultiplier = false
-                available.append(nodes[idx])
+                eligible.append(nodes[idx])
             }
         }
 
-        let matching: [NodeResult]
-        switch testScope {
-        case .topByLatency, .allAvailable:
-            matching = available
-        case .filteredTop:
-            matching = available.filter {
-                searchText.isEmpty
-                    || $0.name.localizedCaseInsensitiveContains(searchText)
-                    || ($0.metadata.regionCode?.localizedCaseInsensitiveContains(searchText) == true)
-            }
-        }
-
-        // Rank by Stage 0 scenario score first, then lowest latency.
-        let ranked = matching.sorted { lhs, rhs in
-            let ls = lhs.score(for: scenarioProfile) ?? 0
-            let rs = rhs.score(for: scenarioProfile) ?? 0
-            if ls != rs { return ls > rs }
-            return (lhs.delayMs ?? .infinity) < (rhs.delayMs ?? .infinity)
-        }
-
+        let profile = scenarioProfile
         var selected: [NodeResult]
         switch testScope {
-        case .topByLatency, .filteredTop:
-            selected = Array(ranked.prefix(candidateLimit))
+        case .topByLatency:
+            // Stratified region-bucket sampling ranked by real service unlock & service probe RTT!
+            selected = BenchmarkRunner.stratifiedSample(from: eligible, limit: candidateLimit) { node in
+                ScenarioScorer.stage0TriagePriority(node, profile: profile)
+            }
+        case .filteredTop:
+            let filtered = eligible.filter { matchesSearch($0) }
+            selected = filtered.sorted {
+                ScenarioScorer.stage0TriagePriority($0, profile: profile) > ScenarioScorer.stage0TriagePriority($1, profile: profile)
+            }
         case .allAvailable:
-            selected = ranked
+            selected = eligible.sorted {
+                ScenarioScorer.stage0TriagePriority($0, profile: profile) > ScenarioScorer.stage0TriagePriority($1, profile: profile)
+            }
         }
 
         if includeCurrentNodeBaseline,
            !originalNode.isEmpty,
            !selected.contains(where: { $0.name == originalNode }),
-           let current = available.first(where: { $0.name == originalNode }) {
+           let current = eligible.first(where: { $0.name == originalNode }) {
             selected.append(current)
         }
         return selected
@@ -1132,20 +1301,23 @@ public final class AppModel: ObservableObject {
         originalNode: String,
         isSingleTarget: Bool
     ) -> [(name: String, sample: DownloadSample)] {
-        if isSingleTarget || survivors.count <= 3 {
+        let cap = 4
+        if isSingleTarget || survivors.count <= cap {
             return survivors
         }
 
         let sorted = survivors.sorted { lhs, rhs in
-            let lScore = nodes.first(where: { $0.name == lhs.name })?.score(for: scenarioProfile) ?? 0
-            let rScore = nodes.first(where: { $0.name == rhs.name })?.score(for: scenarioProfile) ?? 0
-            if abs(lScore - rScore) >= 3 {
+            let lNode = nodes.first(where: { $0.name == lhs.name })
+            let rNode = nodes.first(where: { $0.name == rhs.name })
+            let lScore = lNode?.score(for: scenarioProfile) ?? 0
+            let rScore = rNode?.score(for: scenarioProfile) ?? 0
+            if abs(lScore - rScore) >= 2 {
                 return lScore > rScore
             }
             return lhs.sample.bytesPerSecond > rhs.sample.bytesPerSecond
         }
 
-        var finalists = Array(sorted.prefix(3))
+        var finalists = Array(sorted.prefix(cap))
         if includeCurrentNodeBaseline,
            !originalNode.isEmpty,
            !finalists.contains(where: { $0.name == originalNode }),
@@ -1163,55 +1335,60 @@ public final class AppModel: ObservableObject {
         case failed(String)
     }
 
-    private func restoreOriginalNodeIfNotExternallyChanged(
-        group: String,
-        expectedCurrent: String,
-        originalNode: String
+    private func restorePendingGroupsCheckingExternalChange(
+        driverGroup: String,
+        expectedDriverCurrent: String
     ) async -> RestoreOutcome {
+        let itemsToRestore = Array(pendingRestorations.reversed())
         let client = self.client
         let settings = self.settings
-        return await Task.detached(priority: .userInitiated) { () -> RestoreOutcome in
-            do {
-                let current = try await client.currentSelection(group: group, settings: settings)
-                if current == expectedCurrent && current != originalNode {
-                    try await client.selectNode(originalNode, in: group, settings: settings)
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                } else if current != originalNode {
-                    await MainActor.run { self.updateGroupSelection(current) }
-                    return .externalChange
-                }
 
-                let verified = try await client.currentSelection(group: group, settings: settings)
-                await MainActor.run { self.updateGroupSelection(verified) }
-                if verified != originalNode {
-                    return .failed("无法确认原节点已恢复，请在 Clash Verge 中检查当前选择")
+        do {
+            let liveDriverCurrent = try await client.currentSelection(group: driverGroup, settings: settings)
+            if liveDriverCurrent != expectedDriverCurrent {
+                updateGroupSelection(liveDriverCurrent, in: driverGroup)
+                // Restore any outer parent group that wasn't the manually changed group
+                for item in itemsToRestore where item.group != driverGroup {
+                    try? await client.selectNode(item.originalNode, in: item.group, settings: settings)
+                    updateGroupSelection(item.originalNode, in: item.group)
                 }
-                return .restored
-            } catch {
-                do {
-                    try await client.selectNode(originalNode, in: group, settings: settings)
-                    await MainActor.run { self.updateGroupSelection(originalNode) }
-                    return .failed("测速期间连接异常，已尝试恢复原节点")
-                } catch {
-                    await MainActor.run {
-                        self.errorMessage = "自动恢复原节点失败：\(error.localizedDescription)"
-                        self.showError = true
-                    }
-                    return .failed("原节点恢复失败，请在 Clash Verge 中手动检查")
+                return .externalChange
+            }
+
+            for item in itemsToRestore {
+                let current = try await client.currentSelection(group: item.group, settings: settings)
+                if current != item.originalNode {
+                    try await client.selectNode(item.originalNode, in: item.group, settings: settings)
+                }
+                updateGroupSelection(item.originalNode, in: item.group)
+            }
+
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            for item in itemsToRestore {
+                let verified = try await client.currentSelection(group: item.group, settings: settings)
+                updateGroupSelection(verified, in: item.group)
+                if verified != item.originalNode {
+                    return .failed("无法确认分组「\(item.group)」已恢复为原节点，请在 Clash Verge 中检查")
                 }
             }
-        }.value
+            return .restored
+        } catch {
+            for item in itemsToRestore {
+                try? await client.selectNode(item.originalNode, in: item.group, settings: settings)
+                updateGroupSelection(item.originalNode, in: item.group)
+            }
+            return .failed("测速结束恢复原节点时出现异常，请在 Clash Verge 中核对当前选择")
+        }
     }
 
-    private func forceRestorePendingNodeAsync() async {
-        guard let pending = pendingRestoration else { return }
-        let client = self.client
-        let settings = self.settings
-        await Task.detached(priority: .userInitiated) {
-            try? await client.selectNode(pending.originalNode, in: pending.group, settings: settings)
-        }.value
-        updateGroupSelection(pending.originalNode)
-        pendingRestoration = nil
+    private func restoreAllPendingGroupsAsync() async {
+        guard !pendingRestorations.isEmpty else { return }
+        let items = Array(pendingRestorations.reversed())
+        pendingRestorations = []
+        for item in items {
+            try? await client.selectNode(item.originalNode, in: item.group, settings: settings)
+            updateGroupSelection(item.originalNode, in: item.group)
+        }
     }
 
     private func applyGroupSelection(_ groupName: String, from snapshot: CoreSnapshot) {
@@ -1252,6 +1429,9 @@ public final class AppModel: ObservableObject {
                 nodes[index].pilotSpeed = nil
                 nodes[index].speedSamples = []
                 nodes[index].parallelSpeed = nil
+                nodes[index].peakBurstSpeed = nil
+                nodes[index].tailSteadySpeed = nil
+                nodes[index].isBurstThrottled = false
                 nodes[index].loadedDelayMs = nil
                 nodes[index].ttfbMs = nil
                 nodes[index].throughputSparkline = []
@@ -1275,6 +1455,9 @@ public final class AppModel: ObservableObject {
             $0.pilotSpeed = nil
             $0.speedSamples = []
             $0.parallelSpeed = nil
+            $0.peakBurstSpeed = nil
+            $0.tailSteadySpeed = nil
+            $0.isBurstThrottled = false
             $0.loadedDelayMs = nil
             $0.ttfbMs = nil
             $0.throughputSparkline = []
@@ -1290,8 +1473,9 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func updateGroupSelection(_ name: String) {
-        guard let index = groups.firstIndex(where: { $0.name == activeGroupName }) else { return }
+    private func updateGroupSelection(_ name: String, in groupName: String? = nil) {
+        let target = groupName ?? activeGroupName
+        guard let index = groups.firstIndex(where: { $0.name == target }) else { return }
         groups[index].current = name
     }
 
@@ -1308,32 +1492,49 @@ public final class AppModel: ObservableObject {
     }
 
     private func loadPreferences() {
+        let schema = defaults.string(forKey: Keys.prefSchemaVersion)
         if let rawProfile = defaults.string(forKey: Keys.scenarioProfile),
            let profile = ScenarioProfile(rawValue: rawProfile) {
             scenarioProfile = profile
         }
         let limit = defaults.integer(forKey: Keys.candidateLimit)
-        if [5, 8, 12, 20].contains(limit) {
-            candidateLimit = limit
+        if [8, 12, 20, 35].contains(limit) {
+            candidateLimit = (schema == "0.5") ? limit : max(12, limit)
+        } else {
+            candidateLimit = 12
         }
-        if let rawScope = defaults.string(forKey: Keys.testScope),
-           let scope = TestScope(rawValue: rawScope) {
-            testScope = scope
+        if let rawScope = defaults.string(forKey: Keys.testScope) {
+            switch rawScope {
+            case "分区均衡优选", "优选前 N 个": testScope = .topByLatency
+            case "当前筛选列表", "筛选前 N 个": testScope = .filteredTop
+            case "全部可用节点", "全部可用": testScope = .allAvailable
+            default: break
+            }
         }
         if defaults.object(forKey: Keys.includeBaseline) != nil {
             includeCurrentNodeBaseline = defaults.bool(forKey: Keys.includeBaseline)
         }
-        if let rawSort = defaults.string(forKey: Keys.sortMode),
-           let mode = SortMode(rawValue: rawSort) {
-            sortMode = mode
+        if let rawSort = defaults.string(forKey: Keys.sortMode) {
+            switch rawSort {
+            case "场景推荐": sortMode = .scenarioScore
+            case "稳态速度", "下载速度": sortMode = .speed
+            case "首包响应", "低延迟": sortMode = .latency
+            case "稳定性": sortMode = .stability
+            default: break
+            }
         }
         if let data = defaults.data(forKey: Keys.settings),
            let decoded = try? JSONDecoder().decode(ControllerSettings.self, from: data) {
             settings = decoded
         }
+        if schema != "0.5" {
+            defaults.set("0.5", forKey: Keys.prefSchemaVersion)
+            savePreferences()
+        }
     }
 
     private func savePreferences() {
+        defaults.set("0.5", forKey: Keys.prefSchemaVersion)
         defaults.set(scenarioProfile.rawValue, forKey: Keys.scenarioProfile)
         defaults.set(candidateLimit, forKey: Keys.candidateLimit)
         defaults.set(testScope.rawValue, forKey: Keys.testScope)

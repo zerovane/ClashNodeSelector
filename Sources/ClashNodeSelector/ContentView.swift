@@ -76,6 +76,17 @@ struct ContentView: View {
 
     // MARK: - 1. Single-Row Top Bar
 
+    private var scopeQuickLabel: String {
+        switch model.testScope {
+        case .topByLatency:
+            return "均衡测 \(model.candidateLimit) 个"
+        case .filteredTop:
+            return "测筛选 (\(model.previewCandidateCount))"
+        case .allAvailable:
+            return "测全部 (\(model.previewCandidateCount))"
+        }
+    }
+
     private var topBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
@@ -90,8 +101,7 @@ struct ContentView: View {
                         set: { model.selectGroup($0) }
                     )) {
                         ForEach(model.groups) { group in
-                            let tag = group.isDedicatedSubGroup ? " · 分流" : ""
-                            Text("\(group.name) (\(group.leafCount))\(tag)").tag(group.name)
+                            Text("\(group.name) (\(group.leafCount))").tag(group.name)
                         }
                     }
                     .labelsHidden()
@@ -119,10 +129,54 @@ struct ContentView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 210)
-            .help("切换评估场景：流媒体重下载带宽、AI 办公重服务解锁、低延迟重抖动与抗膨胀")
+            .frame(width: 206)
+            .help("切换评估场景：流媒体重稳态带宽与防掉速、AI 办公重真解锁与真实首包 TTFB、会议游戏重平稳与抗满载膨胀")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            // Direct visible scope selector so users always see why N vs All nodes are speed-tested!
+            Menu {
+                Section("跨地区均衡抽样实测（推荐）") {
+                    ForEach([8, 12, 20, 35], id: \.self) { count in
+                        Button {
+                            model.testScope = .topByLatency
+                            model.candidateLimit = count
+                        } label: {
+                            if model.testScope == .topByLatency && model.candidateLimit == count {
+                                Label("各地区均衡优选 \(count) 个", systemImage: "checkmark")
+                            } else {
+                                Text("各地区均衡优选 \(count) 个")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    model.testScope = .filteredTop
+                } label: {
+                    if model.testScope == .filteredTop {
+                        Label("实测当前搜索筛选列表", systemImage: "checkmark")
+                    } else {
+                        Text("实测当前搜索筛选列表")
+                    }
+                }
+                Button {
+                    model.testScope = .allAvailable
+                } label: {
+                    if model.testScope == .allAvailable {
+                        Label("实测全部可用节点（较耗流量）", systemImage: "checkmark")
+                    } else {
+                        Text("实测全部可用节点（较耗流量）")
+                    }
+                }
+            } label: {
+                Text(scopeQuickLabel)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .menuStyle(.borderedButton)
+            .fixedSize()
+            .disabled(model.isLoading || model.isTesting)
+            .help("选择参与真实下载带宽与首包 TTFB 实测的节点范围")
 
             if model.isTesting || model.isLoading {
                 Button(role: .destructive) {
@@ -140,15 +194,16 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.isConnected || model.nodes.isEmpty)
-                .help("执行延迟筛选、解锁探测与真实下载测速")
+                .help("执行跨地区真解锁筛查、3.3s 稳态带宽、真实 HTTPS 首包 TTFB 与防掉速实测")
             }
 
             Button {
                 uiState.showOptionsPopover.toggle()
             } label: {
-                Label("选项", systemImage: "slider.horizontal.3")
+                Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.bordered)
+            .help("测速源切换、仅测连通与报告导出")
             .popover(isPresented: $uiState.showOptionsPopover, arrowEdge: .bottom) {
                 optionsPopoverContent
             }
@@ -169,7 +224,7 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .disabled(model.isTesting)
-            .help("设置")
+            .help("连接与高倍率护栏设置")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -179,56 +234,30 @@ struct ContentView: View {
 
     private var optionsPopoverContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("测速选项")
+            Text("测速源与高级选项")
                 .font(.system(size: 13, weight: .semibold))
 
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    Text("测试范围")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $model.testScope) {
-                        ForEach(TestScope.allCases) { scope in
-                            Text(scope.rawValue).tag(scope)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("下载测速源（若命中直连规则会自动兜底切换）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Picker("", selection: Binding(
+                    get: {
+                        switch model.settings.speedPreset {
+                        case .appleCDN: return SpeedTargetPreset.appleCDN
+                        case .cachefly: return SpeedTargetPreset.cachefly
+                        default: return SpeedTargetPreset.cloudflare
                         }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .disabled(model.isTesting)
+                    },
+                    set: { model.settings.speedPreset = $0 }
+                )) {
+                    Text("Cloudflare").tag(SpeedTargetPreset.cloudflare)
+                    Text("Apple CDN").tag(SpeedTargetPreset.appleCDN)
+                    Text("CacheFly").tag(SpeedTargetPreset.cachefly)
                 }
-
-                if model.testScope != .allAvailable {
-                    GridRow {
-                        Text("候选数量")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Picker("", selection: $model.candidateLimit) {
-                            Text("前 5 个").tag(5)
-                            Text("前 8 个").tag(8)
-                            Text("前 12 个").tag(12)
-                            Text("前 20 个").tag(20)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .disabled(model.isTesting)
-                    }
-                }
-
-                GridRow {
-                    Text("下载源")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: Binding(
-                        get: { model.settings.speedPreset == .appleCDN ? SpeedTargetPreset.appleCDN : SpeedTargetPreset.cloudflare },
-                        set: { model.settings.speedPreset = $0 }
-                    )) {
-                        Text("Cloudflare").tag(SpeedTargetPreset.cloudflare)
-                        Text("Apple CDN").tag(SpeedTargetPreset.appleCDN)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .disabled(model.isTesting)
-                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .disabled(model.isTesting)
             }
 
             Toggle("包含当前节点作为对比基准", isOn: $model.includeCurrentNodeBaseline)
@@ -236,7 +265,7 @@ struct ContentView: View {
                 .font(.system(size: 11))
                 .disabled(model.isTesting || model.testScope == .allAvailable)
 
-            Text("预计物理下载最多约 \(model.estimatedMaxTrafficMB) MB（折算倍率约 \(model.estimatedBilledTrafficMB) MB，\(model.previewCandidateCount) 个候选）\(model.protectedHighMultiplierCount > 0 ? "；已保护跳过 \(model.protectedHighMultiplierCount) 个高倍率节点" : "")。")
+            Text("本轮预计实测 \(model.previewCandidateCount) 个候选，物理下载最多约 \(model.estimatedMaxTrafficMB) MB（折算倍率约 \(model.estimatedBilledTrafficMB) MB）\(model.protectedHighMultiplierCount > 0 ? "；自动跳过 \(model.protectedHighMultiplierCount) 个高倍率节点下载" : "")。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -248,7 +277,7 @@ struct ContentView: View {
                     uiState.showOptionsPopover = false
                     model.startLatencyOnlyTask()
                 } label: {
-                    Label("仅测延迟与解锁", systemImage: "waveform.path.ecg")
+                    Label("仅测连通与解锁", systemImage: "checkmark.shield")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -276,7 +305,7 @@ struct ContentView: View {
             }
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 315)
     }
 
     // MARK: - Banners
@@ -331,7 +360,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 2. Current vs Recommended Summary Strip
+    // MARK: - 2. Current vs Verified Recommended Summary Strip
 
     private var summaryStrip: some View {
         Group {
@@ -384,13 +413,13 @@ struct ContentView: View {
                     Text("当前节点")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
-                    if let group = model.activeGroup, group.isDedicatedSubGroup {
-                        Text("分流组")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.green)
+                    if currentNode?.isBurstThrottled == true {
+                        Text("突发掉速")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.orange)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.12), in: Capsule())
+                            .background(Color.orange.opacity(0.14), in: Capsule())
                     }
                     Spacer(minLength: 4)
                     if !model.currentNodeName.isEmpty {
@@ -400,7 +429,7 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .disabled(!model.isConnected || model.isTesting || model.isLoading)
-                        .help("仅对当前正在使用的节点测真实下载速度与解锁")
+                        .help("单独实测当前节点的稳态下载带宽与真实 HTTPS 首包时间")
                     }
                 }
 
@@ -410,23 +439,27 @@ struct ContentView: View {
                     .truncationMode(.middle)
 
                 HStack(spacing: 8) {
-                    if let speed = currentNode?.medianSpeed {
-                        Text(String(format: "%.1f MB/s", speed))
+                    if let speed = currentNode?.sustainedSpeed {
+                        Text(String(format: "稳态 %.1f MB/s", speed))
                             .font(.system(size: 12, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.primary)
                     } else {
-                        Text("未测下载")
+                        Text("未测真实带宽")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     Text("·")
                         .foregroundStyle(.tertiary)
-                    if let delay = currentNode?.delayMs {
-                        Text(String(format: "%.0f ms", delay))
+                    if let resp = currentNode?.effectiveResponseMs {
+                        Text(String(format: "首包 %.0f ms", resp))
                             .font(.system(size: 11, design: .rounded).monospacedDigit())
                             .foregroundStyle(.secondary)
+                    } else if let ping = currentNode?.delayMs {
+                        Text(String(format: "空包 %.0f ms", ping))
+                            .font(.system(size: 11, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.tertiary)
                     } else {
-                        Text(currentNode?.isTimedOut == true ? "超时" : "延迟 —")
+                        Text(currentNode?.isTimedOut == true ? "超时" : "待检测")
                             .font(.system(size: 11))
                             .foregroundStyle(currentNode?.isTimedOut == true ? Color.orange : Color.secondary)
                     }
@@ -440,12 +473,12 @@ struct ContentView: View {
             Divider()
                 .frame(height: 46)
 
-            // Right: Recommended Best Node
+            // Right: Verified Data-Plane Recommended Node (NEVER recommends unverified ping-only nodes!)
             if let best = model.bestNode, let score = best.score(for: model.scenarioProfile) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text("「\(model.scenarioProfile.shortTitle)」推荐")
+                            Text("「\(model.scenarioProfile.shortTitle)」实测推荐")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
                             Text("\(score)分")
@@ -468,20 +501,18 @@ struct ContentView: View {
                             .truncationMode(.middle)
 
                         HStack(spacing: 8) {
-                            if let speed = best.medianSpeed {
-                                Text(String(format: "%.1f MB/s", speed))
+                            if let speed = best.sustainedSpeed {
+                                Text(String(format: "稳态 %.1f MB/s", speed))
                                     .font(.system(size: 12, weight: .bold, design: .rounded).monospacedDigit())
                                     .foregroundStyle(.green)
-                            } else {
-                                Text("仅测延迟")
-                                    .font(.system(size: 11))
+                            }
+                            if let resp = best.effectiveResponseMs {
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+                                Text(String(format: "首包 %.0f ms", resp))
+                                    .font(.system(size: 11, design: .rounded).monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-                            Text(best.delayMs.map { String(format: "%.0f ms", $0) } ?? "—")
-                                .font(.system(size: 11, design: .rounded).monospacedDigit())
-                                .foregroundStyle(.secondary)
                             if !best.serviceProbes.isEmpty {
                                 ServiceBadgesRow(node: best, profile: model.scenarioProfile)
                             }
@@ -510,20 +541,24 @@ struct ContentView: View {
             } else {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("尚未测出推荐节点")
+                        Text(model.latencyTested ? "仅完成连通初筛（未测真实带宽）" : "尚未实测真实带宽与首包响应")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("点击右上角「开始测速」测下载速度与解锁，或先快速筛一遍延迟。")
+                        Text(model.latencyTested
+                             ? "空包延迟不代表真实体验，点击右上角「开始测速」测量稳态吞吐与真实首包 TTFB。"
+                             : "点击右上角「开始测速」跨地区优选真实稳态速度与服务真解锁。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
                     Spacer(minLength: 4)
-                    Button("先测延迟") {
-                        model.startLatencyOnlyTask()
+                    if !model.latencyTested {
+                        Button("仅测连通") {
+                            model.startLatencyOnlyTask()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!model.isConnected || model.nodes.isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!model.isConnected || model.nodes.isEmpty)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -535,8 +570,8 @@ struct ContentView: View {
             return "当前即最优"
         }
         guard let baseline = model.currentBaselineNode else { return nil }
-        if let bestSpeed = best.medianSpeed, let baseSpeed = baseline.medianSpeed, bestSpeed - baseSpeed > 0.2, baseSpeed > 0 {
-            return String(format: "快 %.1fx", bestSpeed / baseSpeed)
+        if let bestSpeed = best.sustainedSpeed, let baseSpeed = baseline.sustainedSpeed, bestSpeed - baseSpeed > 0.3, baseSpeed > 0.05 {
+            return String(format: "稳态快 %.1fx", bestSpeed / baseSpeed)
         }
         if let bs = best.score(for: model.scenarioProfile),
            let cs = baseline.score(for: model.scenarioProfile),
@@ -546,7 +581,7 @@ struct ContentView: View {
         return nil
     }
 
-    // MARK: - 3. High-Signal 5-Column Node List
+    // MARK: - 3. High-Signal 5-Column Node List (Strictly Apples-to-Apples Metrics)
 
     private var nodeListSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -554,9 +589,15 @@ struct ContentView: View {
                 Text("节点列表")
                     .font(.system(size: 14, weight: .semibold))
 
-                Text(model.latencyTested ? "\(model.availableCount)/\(model.nodes.count) 可用" : "\(model.nodes.count) 个节点")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                if model.testedSpeedCount > 0 {
+                    Text("已实测带宽 \(model.testedSpeedCount) 个 · 可用 \(model.availableCount)/\(model.nodes.count)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(model.latencyTested ? "连通 \(model.availableCount)/\(model.nodes.count)（待测带宽）" : "\(model.nodes.count) 个节点")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
 
                 if model.protectedHighMultiplierCount > 0 {
                     Text("高倍保护 \(model.protectedHighMultiplierCount)")
@@ -571,26 +612,26 @@ struct ContentView: View {
                 Spacer()
 
                 Picker("排序", selection: $model.sortMode) {
-                    Text("评分").tag(SortMode.scenarioScore)
-                    Text("速度").tag(SortMode.speed)
-                    Text("延迟").tag(SortMode.latency)
-                    Text("稳定").tag(SortMode.stability)
+                    Text("推荐").tag(SortMode.scenarioScore)
+                    Text("稳态速度").tag(SortMode.speed)
+                    Text("首包响应").tag(SortMode.latency)
+                    Text("平稳度").tag(SortMode.stability)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 196)
+                .frame(width: 220)
 
                 TextField("搜索节点 / 地区", text: $model.searchText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 155)
+                    .frame(width: 150)
             }
 
-            // 5-column table header
+            // 5-column apples-to-apples header
             HStack(spacing: 10) {
                 Text("节点").frame(maxWidth: .infinity, alignment: .leading)
-                Text("评分 / 解锁").frame(width: 122, alignment: .leading)
-                Text("下载速度").frame(width: 92, alignment: .trailing)
-                Text("延迟").frame(width: 78, alignment: .trailing)
+                Text("实测分 / 解锁").frame(width: 126, alignment: .leading)
+                Text("单流稳态速度").frame(width: 98, alignment: .trailing)
+                Text("首包响应 (TTFB)").frame(width: 94, alignment: .trailing)
                 Text("操作").frame(width: 92, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .medium))
@@ -645,7 +686,7 @@ struct ContentView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
             Spacer()
-            Text("点击任意节点查看详情与速度曲线 · 测速源：\(model.settings.speedPreset.rawValue) · v\(appVersion)")
+            Text("点击节点查看 14 段吞吐掉速曲线与路由链 · 测速源：\(model.settings.speedPreset.rawValue) · v\(appVersion)")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }
@@ -655,7 +696,7 @@ struct ContentView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
     }
 
     private func saveCSVReport() {
@@ -683,6 +724,7 @@ struct ServiceBadgesRow: View {
         HStack(spacing: 3) {
             ForEach(items) { probe in
                 if let passed = node.serviceProbes[probe] {
+                    let msHint = node.serviceProbeDelays[probe].map { String(format: " (%.0fms)", $0) } ?? ""
                     Text(probe.shortBadge)
                         .font(.system(size: 9, weight: .semibold, design: .rounded))
                         .foregroundStyle(passed ? Color.green : Color.red)
@@ -692,7 +734,7 @@ struct ServiceBadgesRow: View {
                             (passed ? Color.green : Color.red).opacity(0.12),
                             in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                         )
-                        .help("\(probe.rawValue): \(passed ? "可达" : "受限或超时")")
+                        .help("\(probe.rawValue): \(passed ? "真解锁可达\(msHint)" : "受限或超时")")
                 }
             }
         }
@@ -716,61 +758,80 @@ private struct CompactNodeRow: View {
     private var scoreColor: Color {
         guard let score = scoreBreakdown?.totalScore else { return .secondary }
         if score >= 78 { return .green }
-        if score >= 55 { return .accentColor }
-        return .orange
+        if score >= 52 { return .accentColor }
+        if score > 0 { return .orange }
+        return .red
     }
 
     private var primarySpeedText: String {
-        if let speed = node.medianSpeed {
+        if let speed = node.sustainedSpeed {
             return String(format: "%.1f MB/s", speed)
         }
         return "—"
     }
 
     private var speedSubLabel: String? {
+        if node.isBurstThrottled, let peak = node.peakBurstSpeed, let tail = node.tailSteadySpeed {
+            return String(format: "突发%.0f→%.1fM", peak, tail)
+        }
+        if let p4 = node.parallelSpeed {
+            return String(format: "4路 %.1fM", p4)
+        }
         if node.skippedDownloadDueToMultiplier {
             return "高倍跳过"
         }
         if node.routeVerified == false {
-            return "路由异常"
+            return "路由未通过"
         }
-        if node.parallelSpeed != nil {
-            return "4路并发"
+        if node.errorMessage != nil {
+            return "请求失败"
         }
-        if node.singleMedianSpeed != nil || node.pilotSpeed != nil {
-            return "单流稳态"
+        if node.sustainedSpeed != nil {
+            return "3.3s 稳态"
         }
         return nil
     }
 
-    private var primaryLatencyText: String {
-        if let delay = node.delayMs {
-            return String(format: "%.0f ms", delay)
+    private var primaryResponseText: String {
+        if let ttfb = node.ttfbMs {
+            return String(format: "%.0f ms", ttfb)
         }
-        return node.isTimedOut ? "超时" : "—"
+        if let svcMs = node.scenarioServiceMedianDelayMs(for: profile) {
+            return String(format: "%.0f ms", svcMs)
+        }
+        if node.isTimedOut {
+            return "超时"
+        }
+        return "—"
     }
 
-    private var latencySubLabel: String? {
+    private var responseSubLabel: String? {
         if let bloat = node.bufferbloatDeltaMs {
-            return String(format: "满载+%.0f", bloat)
+            return String(format: "满载+%.0fms", bloat)
         }
-        if let jitter = node.jitterMs {
-            return String(format: "±%.0f ms", jitter)
+        if node.ttfbMs != nil, let ping = node.delayMs {
+            return String(format: "空包 %.0fms", ping)
+        }
+        if node.ttfbMs == nil, node.scenarioServiceMedianDelayMs(for: profile) != nil {
+            return "服务探针"
+        }
+        if let ping = node.delayMs {
+            return String(format: "空包 %.0fms", ping)
         }
         return nil
     }
 
     private var hasIssue: Bool {
-        node.routeVerified == false || node.errorMessage != nil || node.warningMessage != nil || scoreBreakdown?.gateReason != nil
+        node.isBurstThrottled || node.routeVerified == false || node.errorMessage != nil || node.warningMessage != nil || scoreBreakdown?.gateReason != nil
     }
 
     var body: some View {
         HStack(spacing: 10) {
-            // 1. Node Name + Rank + Important Tags
+            // 1. Node Name + Rank + Tags
             HStack(spacing: 7) {
                 Text(String(format: "%02d", rank))
                     .font(.system(size: 10, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundStyle(rank <= 3 ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(rank <= 4 && node.hasVerifiedThroughput ? Color.accentColor : Color.secondary)
                     .frame(width: 20, alignment: .leading)
 
                 Text(node.name)
@@ -787,6 +848,16 @@ private struct CompactNodeRow: View {
                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                 }
 
+                if node.isBurstThrottled {
+                    Text("掉速")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .help(node.warningMessage ?? "前段突发高速，后段严重限速掉速")
+                }
+
                 if node.metadata.isHighMultiplier || node.metadata.isLowMultiplier,
                    let badge = node.metadata.badgeLabel {
                     Text(badge)
@@ -800,7 +871,7 @@ private struct CompactNodeRow: View {
                         )
                 }
 
-                if hasIssue {
+                if hasIssue && !node.isBurstThrottled {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
@@ -809,53 +880,65 @@ private struct CompactNodeRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 2. Score & Service Unlock
+            // 2. Verified Score (or Honest "待测" tag) & Service Unlock Badges
             HStack(spacing: 6) {
                 if let bd = scoreBreakdown {
-                    Text("\(bd.totalScore)\(bd.isStage0Estimate ? "*" : "")")
+                    Text("\(bd.totalScore)")
                         .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(scoreColor)
-                        .frame(minWidth: 32)
+                        .frame(minWidth: 34)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(scoreColor.opacity(0.13), in: Capsule())
-                        .help(bd.isStage0Estimate ? "仅基于延迟与解锁的预估分（尚未跑下载）" : "综合实测评分")
+                        .help(bd.gateReason ?? "基于真实稳态带宽、首包 TTFB 与服务解锁的实测评分")
+                } else if node.isAvailable {
+                    Text("待测")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
+                        .help("仅完成基础连通，点击右侧测速表盘图标或扩大测速范围可测真实带宽")
                 } else {
                     Text("—")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
-                        .frame(width: 32, alignment: .center)
+                        .frame(width: 34, alignment: .center)
                 }
 
                 ServiceBadgesRow(node: node, profile: profile)
             }
-            .frame(width: 122, alignment: .leading)
+            .frame(width: 126, alignment: .leading)
 
-            // 3. Download Speed
+            // 3. Same-Unit Sustained Single-Stream Speed
             VStack(alignment: .trailing, spacing: 1) {
                 Text(primarySpeedText)
-                    .font(.system(size: 12, weight: node.medianSpeed != nil ? .semibold : .regular, design: .rounded).monospacedDigit())
-                    .foregroundStyle(node.medianSpeed != nil ? Color.primary : Color.secondary)
+                    .font(.system(size: 12, weight: node.sustainedSpeed != nil ? .semibold : .regular, design: .rounded).monospacedDigit())
+                    .foregroundStyle(node.isBurstThrottled ? Color.orange : (node.sustainedSpeed != nil ? Color.primary : Color.secondary))
                 if let sub = speedSubLabel {
                     Text(sub)
-                        .font(.system(size: 9))
-                        .foregroundStyle(node.routeVerified == false || node.skippedDownloadDueToMultiplier ? Color.orange : Color.secondary)
+                        .font(.system(size: 9, design: .rounded).monospacedDigit())
+                        .foregroundStyle(
+                            (node.isBurstThrottled || node.routeVerified == false || node.errorMessage != nil || node.skippedDownloadDueToMultiplier)
+                                ? Color.orange
+                                : Color.secondary
+                        )
                 }
             }
-            .frame(width: 92, alignment: .trailing)
+            .frame(width: 98, alignment: .trailing)
 
-            // 4. Latency & Jitter/Bloat
+            // 4. Real HTTPS First-Byte Response (TTFB) vs Empty Ping Sub-label
             VStack(alignment: .trailing, spacing: 1) {
-                Text(primaryLatencyText)
-                    .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundStyle(node.isTimedOut ? Color.orange : (node.isAvailable ? Color.primary : Color.secondary))
-                if let sub = latencySubLabel {
+                Text(primaryResponseText)
+                    .font(.system(size: 11, weight: node.ttfbMs != nil ? .medium : .regular, design: .rounded).monospacedDigit())
+                    .foregroundStyle(node.isTimedOut ? Color.orange : (node.ttfbMs != nil ? Color.primary : Color.secondary))
+                if let sub = responseSubLabel {
                     Text(sub)
                         .font(.system(size: 9, design: .rounded).monospacedDigit())
-                        .foregroundStyle((node.bufferbloatDeltaMs ?? 0) >= 150 ? Color.orange : Color.secondary)
+                        .foregroundStyle((node.bufferbloatDeltaMs ?? 0) >= 180 ? Color.orange : Color.secondary)
                 }
             }
-            .frame(width: 78, alignment: .trailing)
+            .frame(width: 94, alignment: .trailing)
 
             // 5. Actions (Single-test icon + Switch)
             HStack(spacing: 6) {
@@ -866,9 +949,9 @@ private struct CompactNodeRow: View {
                         .font(.system(size: 11))
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(node.hasVerifiedThroughput ? Color.secondary : Color.accentColor)
                 .disabled(isBusy)
-                .help("单独测速此节点")
+                .help("单独实测此节点的稳态下载速度与真实首包 TTFB")
 
                 if node.name == currentNode {
                     Text("使用中")
@@ -892,8 +975,8 @@ private struct CompactNodeRow: View {
             onInspect()
         }
         .contextMenu {
-            Button("查看评分拆解与速度曲线") { onInspect() }
-            Button("单独测速此节点") { onTestSingle() }
+            Button("查看评分拆解、TTFB 与掉速曲线") { onInspect() }
+            Button("单独实测此节点") { onTestSingle() }
                 .disabled(isBusy)
             if node.name != currentNode {
                 Button("立即切换到此节点") { onSwitch() }

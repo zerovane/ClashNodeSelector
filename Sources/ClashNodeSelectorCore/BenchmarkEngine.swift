@@ -22,6 +22,68 @@ public enum BenchmarkRunner {
     private static let gstatic204 = "https://www.gstatic.com/generate_204"
     private static let cloudflare204 = "https://cp.cloudflare.com/generate_204"
 
+    /// Stratified region-bucket round-robin selector.
+    /// Prevents low-ping nearby congested clusters (e.g. 30 HK nodes) from monopolizing all benchmark slots
+    /// while high-throughput medium-RTT regions (JP, SG, TW, US, KR, EU) get excluded.
+    public static func stratifiedSample(
+        from candidates: [NodeResult],
+        limit: Int,
+        priorityScore: (NodeResult) -> Double
+    ) -> [NodeResult] {
+        guard limit > 0, candidates.count > limit else {
+            return Array(candidates.sorted { priorityScore($0) > priorityScore($1) }.prefix(max(0, limit)))
+        }
+
+        var buckets: [String: [NodeResult]] = [:]
+        for node in candidates {
+            let key = node.metadata.regionCode ?? "OTHER"
+            buckets[key, default: []].append(node)
+        }
+
+        for key in buckets.keys {
+            buckets[key]?.sort { lhs, rhs in
+                let lp = priorityScore(lhs)
+                let rp = priorityScore(rhs)
+                if abs(lp - rp) > 0.001 {
+                    return lp > rp
+                }
+                return (lhs.delayMs ?? .infinity) < (rhs.delayMs ?? .infinity)
+            }
+        }
+
+        // Order region buckets by their strongest representative's priority score.
+        let orderedKeys = buckets.keys.sorted { k1, k2 in
+            let p1 = buckets[k1]?.first.map(priorityScore) ?? -1
+            let p2 = buckets[k2]?.first.map(priorityScore) ?? -1
+            if abs(p1 - p2) > 0.001 {
+                return p1 > p2
+            }
+            return k1 < k2
+        }
+
+        var chosen: [NodeResult] = []
+        chosen.reserveCapacity(limit)
+        var round = 0
+
+        while chosen.count < limit {
+            var addedInRound = false
+            for key in orderedKeys {
+                guard let list = buckets[key], round < list.count else { continue }
+                chosen.append(list[round])
+                addedInRound = true
+                if chosen.count >= limit {
+                    break
+                }
+            }
+            if !addedInRound {
+                break
+            }
+            round += 1
+        }
+
+        return chosen
+    }
+
     /// Zero-switch Stage 0 health & service reachability probe for a set of nodes with bounded concurrency.
     public static func runStage0Probes(
         nodeNames: [String],
@@ -34,7 +96,7 @@ public enum BenchmarkRunner {
     ) async throws {
         guard !nodeNames.isEmpty else { return }
         let serviceTargets = ServiceProbeID.weightedProbes(for: profile).map(\.probe)
-        let latencySampleTargetCount = (profile == .realtime) ? 4 : 2
+        let latencySampleTargetCount = (profile == .realtime) ? 3 : 2
 
         try await withThrowingTaskGroup(of: Stage0NodeOutcome.self) { group in
             var iterator = nodeNames.makeIterator()
@@ -87,12 +149,12 @@ public enum BenchmarkRunner {
         for idx in 0..<sampleCount {
             if Task.isCancelled { break }
             totalAttempts += 1
-            let probeURL = (idx % 2 == 0) ? gstatic204 : cloudflare204
+            let probeURL = (idx % 2 == 0) ? cloudflare204 : gstatic204
             if let ms = try? await client.testNodeDelay(
                 nodeName,
                 url: probeURL,
                 expectedStatus: "204",
-                timeoutMs: 3000,
+                timeoutMs: 3200,
                 settings: settings
             ), ms > 0 {
                 samples.append(ms)
@@ -100,11 +162,10 @@ public enum BenchmarkRunner {
                 failedAttempts += 1
             }
             if idx + 1 < sampleCount {
-                try? await Task.sleep(nanoseconds: 70_000_000)
+                try? await Task.sleep(nanoseconds: 55_000_000)
             }
         }
 
-        // Only probe scenario services if the node responded to at least one basic delay check.
         var probes: [ServiceProbeID: Bool] = [:]
         var probeDelays: [ServiceProbeID: Double] = [:]
 

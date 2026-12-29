@@ -32,20 +32,20 @@ public enum ScenarioProfile: String, CaseIterable, Identifiable, Codable, Sendab
     public var subtitle: String {
         switch self {
         case .streaming:
-            return "重单流稳态与并发吞吐 · 探测 YouTube / TikTok / Disney+"
+            return "重持续稳态吞吐与防掉速 · 探测 YouTube / TikTok / Disney+"
         case .aiProductivity:
-            return "重服务解锁与首包响应 · 探测 OpenAI / Gemini / GitHub / TG"
+            return "重服务真解锁与真实 HTTPS 首包 (TTFB) · 探测 OpenAI / Gemini / GitHub / TG"
         case .realtime:
-            return "重低延迟、低抖动与抗满载队列膨胀 (Anti-Bufferbloat)"
+            return "重真实首包响应、平稳度与满载抗膨胀 (Anti-Bufferbloat)"
         }
     }
 
     /// Approximate maximum physical download budget per candidate node in MB.
     public var estimatedPerNodePhysicalMB: Int {
         switch self {
-        case .streaming: return 48
-        case .aiProductivity: return 8
-        case .realtime: return 28
+        case .streaming: return 36
+        case .aiProductivity: return 22
+        case .realtime: return 26
         }
     }
 }
@@ -140,7 +140,8 @@ public enum ServiceProbeID: String, CaseIterable, Identifiable, Codable, Hashabl
             ]
         case .realtime:
             return [
-                (.telegram, 1.0)
+                (.telegram, 0.60),
+                (.github, 0.40)
             ]
         }
     }
@@ -305,6 +306,9 @@ public struct DownloadSample: Sendable {
     public let steadyDuration: Double
     public let bytesPerSecond: Double
     public let ttfbMs: Double?
+    public let peakEarlyMBps: Double?
+    public let tailSteadyMBps: Double?
+    public let isBurstThrottled: Bool
     public let sparklineMBps: [Double]
 
     public var megabytesPerSecond: Double {
@@ -317,6 +321,9 @@ public struct DownloadSample: Sendable {
         steadyDuration: Double,
         bytesPerSecond: Double,
         ttfbMs: Double? = nil,
+        peakEarlyMBps: Double? = nil,
+        tailSteadyMBps: Double? = nil,
+        isBurstThrottled: Bool = false,
         sparklineMBps: [Double] = []
     ) {
         self.bytes = bytes
@@ -324,6 +331,9 @@ public struct DownloadSample: Sendable {
         self.steadyDuration = steadyDuration
         self.bytesPerSecond = bytesPerSecond
         self.ttfbMs = ttfbMs
+        self.peakEarlyMBps = peakEarlyMBps
+        self.tailSteadyMBps = tailSteadyMBps
+        self.isBurstThrottled = isBurstThrottled
         self.sparklineMBps = sparklineMBps
     }
 }
@@ -400,6 +410,25 @@ public struct RouteVerification: Sendable, Equatable {
     }
 }
 
+public struct ActiveRouteObservation: Sendable, Equatable {
+    public let targetHost: String
+    public let chains: [String]
+    public let rule: String
+
+    public var isDirectOrReject: Bool {
+        guard let first = chains.first?.lowercased() else {
+            return chains.contains { ["direct", "reject", "reject-drop", "rejectdrop"].contains($0.lowercased()) }
+        }
+        return ["direct", "reject", "reject-drop", "rejectdrop"].contains(first)
+    }
+
+    public init(targetHost: String, chains: [String], rule: String) {
+        self.targetHost = targetHost
+        self.chains = chains
+        self.rule = rule
+    }
+}
+
 public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
     public var name: String
     public var type: String
@@ -412,6 +441,9 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
     public var pilotSpeed: Double?
     public var speedSamples: [Double] = []
     public var parallelSpeed: Double?
+    public var peakBurstSpeed: Double?
+    public var tailSteadySpeed: Double?
+    public var isBurstThrottled: Bool = false
     public var throughputSparkline: [Double] = []
     public var serviceProbes: [ServiceProbeID: Bool] = [:]
     public var serviceProbeDelays: [ServiceProbeID: Double] = [:]
@@ -441,6 +473,9 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         pilotSpeed: Double? = nil,
         speedSamples: [Double] = [],
         parallelSpeed: Double? = nil,
+        peakBurstSpeed: Double? = nil,
+        tailSteadySpeed: Double? = nil,
+        isBurstThrottled: Bool = false,
         throughputSparkline: [Double] = [],
         serviceProbes: [ServiceProbeID: Bool] = [:],
         serviceProbeDelays: [ServiceProbeID: Double] = [:],
@@ -467,6 +502,9 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         self.pilotSpeed = pilotSpeed
         self.speedSamples = speedSamples
         self.parallelSpeed = parallelSpeed
+        self.peakBurstSpeed = peakBurstSpeed
+        self.tailSteadySpeed = tailSteadySpeed
+        self.isBurstThrottled = isBurstThrottled
         self.throughputSparkline = throughputSparkline
         self.serviceProbes = serviceProbes
         self.serviceProbeDelays = serviceProbeDelays
@@ -485,7 +523,8 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case name, type, metadata, latencyStatus, latencySamples, probeLossRate, ttfbMs, loadedDelayMs
-        case pilotSpeed, speedSamples, parallelSpeed, throughputSparkline, serviceProbes, serviceProbeDelays
+        case pilotSpeed, speedSamples, parallelSpeed, peakBurstSpeed, tailSteadySpeed, isBurstThrottled
+        case throughputSparkline, serviceProbes, serviceProbeDelays
         case adaptiveBytes, bytesDownloaded, skippedDownloadDueToMultiplier, funnelStageReached
         case routeVerified, routeDescription, routeRule, errorMessage, warningMessage, recentScores, lastTestedAt
     }
@@ -504,6 +543,9 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         self.pilotSpeed = try c.decodeIfPresent(Double.self, forKey: .pilotSpeed)
         self.speedSamples = try c.decodeIfPresent([Double].self, forKey: .speedSamples) ?? []
         self.parallelSpeed = try c.decodeIfPresent(Double.self, forKey: .parallelSpeed)
+        self.peakBurstSpeed = try c.decodeIfPresent(Double.self, forKey: .peakBurstSpeed)
+        self.tailSteadySpeed = try c.decodeIfPresent(Double.self, forKey: .tailSteadySpeed)
+        self.isBurstThrottled = try c.decodeIfPresent(Bool.self, forKey: .isBurstThrottled) ?? false
         self.throughputSparkline = try c.decodeIfPresent([Double].self, forKey: .throughputSparkline) ?? []
         self.serviceProbes = try c.decodeIfPresent([ServiceProbeID: Bool].self, forKey: .serviceProbes) ?? [:]
         self.serviceProbeDelays = try c.decodeIfPresent([ServiceProbeID: Double].self, forKey: .serviceProbeDelays) ?? [:]
@@ -520,6 +562,7 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         self.lastTestedAt = try c.decodeIfPresent(Date.self, forKey: .lastTestedAt)
     }
 
+    /// Raw empty-packet delay (`gstatic.com/generate_204`) — used only as alive check, NOT primary responsiveness.
     public var delayMs: Double? {
         if case .measured(let ms) = latencyStatus, ms > 0 {
             return ms
@@ -532,7 +575,46 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
     }
 
     public var isAvailable: Bool {
-        (delayMs ?? 0) > 0
+        (delayMs ?? 0) > 0 || !serviceProbeDelays.isEmpty
+    }
+
+    /// Median response time across passed target service probes (e.g. OpenAI, Gemini, GitHub, YouTube).
+    public var serviceProbeMedianDelayMs: Double? {
+        let passedDelays = serviceProbes.compactMap { key, passed -> Double? in
+            guard passed, let ms = serviceProbeDelays[key], ms > 0 else { return nil }
+            return ms
+        }.sorted()
+        guard !passedDelays.isEmpty else { return nil }
+        let mid = passedDelays.count / 2
+        if passedDelays.count.isMultiple(of: 2) {
+            return (passedDelays[mid - 1] + passedDelays[mid]) / 2.0
+        }
+        return passedDelays[mid]
+    }
+
+    public func scenarioServiceMedianDelayMs(for profile: ScenarioProfile) -> Double? {
+        let relevantKeys = Set(ServiceProbeID.weightedProbes(for: profile).map(\.probe))
+        let passedDelays = serviceProbes.compactMap { key, passed -> Double? in
+            guard passed, relevantKeys.contains(key), let ms = serviceProbeDelays[key], ms > 0 else { return nil }
+            return ms
+        }.sorted()
+        guard !passedDelays.isEmpty else { return serviceProbeMedianDelayMs }
+        let mid = passedDelays.count / 2
+        if passedDelays.count.isMultiple(of: 2) {
+            return (passedDelays[mid - 1] + passedDelays[mid]) / 2.0
+        }
+        return passedDelays[mid]
+    }
+
+    /// Real user-perceived first-byte responsiveness (HTTPS proxy TTFB blended with target service RTT).
+    public var effectiveResponseMs: Double? {
+        if let ttfb = ttfbMs, ttfb > 0 {
+            if let svc = serviceProbeMedianDelayMs {
+                return 0.65 * ttfb + 0.35 * svc
+            }
+            return ttfb
+        }
+        return serviceProbeMedianDelayMs
     }
 
     public var singleMedianSpeed: Double? {
@@ -545,13 +627,46 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         return values[middle]
     }
 
+    /// Apples-to-apples sustained single-stream throughput across ALL tested nodes (penalizing burst-throttle drops).
+    /// Never mixes 4-stream parallel speed with single-stream speed in the same metric.
+    public var sustainedSpeed: Double? {
+        guard let rawSingle = singleMedianSpeed ?? pilotSpeed else { return nil }
+        if isBurstThrottled, let tail = tailSteadySpeed, tail > 0 {
+            return min(rawSingle, tail)
+        }
+        return rawSingle
+    }
+
+    /// Unified primary speed metric used for table display & speed sorting (strictly same-unit sustained speed).
     public var medianSpeed: Double? {
-        parallelSpeed ?? singleMedianSpeed ?? pilotSpeed
+        sustainedSpeed
+    }
+
+    public var hasVerifiedThroughput: Bool {
+        routeVerified == true && errorMessage == nil && sustainedSpeed != nil
+    }
+
+    public var burstDropRatio: Double? {
+        guard let peak = peakBurstSpeed, let tail = tailSteadySpeed, peak > 0.1 else { return nil }
+        return min(1.0, max(0.0, tail / peak))
+    }
+
+    /// Coefficient of variation of post-warmup throughput buckets (measures real data-transfer sawtoothing / packet loss).
+    public var sparklineCV: Double? {
+        let slice: ArraySlice<Double> = throughputSparkline.count >= 6
+            ? throughputSparkline.dropFirst(3)
+            : throughputSparkline[...]
+        guard slice.count >= 3 else { return nil }
+        let mean = slice.reduce(0, +) / Double(slice.count)
+        guard mean > 0.05 else { return nil }
+        let variance = slice.reduce(0.0) { acc, v in acc + (v - mean) * (v - mean) } / Double(slice.count)
+        return sqrt(variance) / mean
     }
 
     public var bufferbloatDeltaMs: Double? {
-        guard let loaded = loadedDelayMs, let idle = delayMs else { return nil }
-        return max(0, loaded - idle)
+        guard let loaded = loadedDelayMs else { return nil }
+        let baseline = delayMs ?? serviceProbeMedianDelayMs ?? 60.0
+        return max(0, loaded - baseline)
     }
 
     public var billedBytesDownloaded: Double {
@@ -559,6 +674,9 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
     }
 
     public var spreadPercent: Double? {
+        if let cv = sparklineCV {
+            return cv * 100.0
+        }
         guard speedSamples.count >= 2 else { return nil }
         let average = speedSamples.reduce(0, +) / Double(speedSamples.count)
         guard average > 0 else { return nil }
@@ -573,10 +691,7 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
     }
 
     public var isQualifiedForStabilitySort: Bool {
-        routeVerified == true
-            && errorMessage == nil
-            && !speedSamples.isEmpty
-            && (singleMedianSpeed ?? 0) >= 0.5
+        hasVerifiedThroughput && !isBurstThrottled && (sustainedSpeed ?? 0) >= 0.8
     }
 
     public var stabilityLabel: String {
@@ -585,20 +700,24 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
         if skippedDownloadDueToMultiplier {
             return "\(metadata.formattedMultiplierText) 保护跳过"
         }
-        if let bloat = bufferbloatDeltaMs, bloat >= 220 {
+        if isBurstThrottled {
+            return "突发掉速"
+        }
+        if let bloat = bufferbloatDeltaMs, bloat >= 240 {
             return "满载拥塞"
         }
-        if let spreadPercent {
-            if (singleMedianSpeed ?? 0) < 0.5 { return "低速" }
-            if spreadPercent <= 15 { return "稳定" }
-            if spreadPercent <= 35 { return "一般" }
-            return "波动较大"
-        }
-        if let single = singleMedianSpeed {
-            return single < 0.5 ? "低速" : (funnelStageReached >= 2 ? "稳定" : "摸底完成")
+        if let sustained = sustainedSpeed {
+            if sustained < 0.8 { return "低速受限" }
+            if let cv = sparklineCV {
+                if cv <= 0.22 { return "稳态优秀" }
+                if cv <= 0.45 { return "平稳可用" }
+                return "吞吐波动"
+            }
+            return funnelStageReached >= 2 ? "稳态优秀" : "实测完成"
         }
         if isTimedOut { return "超时不可用" }
-        if isAvailable { return "连通正常" }
+        if !serviceProbes.isEmpty { return "已验解锁·待测速" }
+        if isAvailable { return "连通·待测速" }
         return "待检测"
     }
 
@@ -620,24 +739,46 @@ public struct NodeResult: Identifiable, Hashable, Codable, Sendable {
 
 public enum SortMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case scenarioScore = "场景推荐"
-    case speed = "下载速度"
-    case latency = "低延迟"
+    case speed = "稳态速度"
+    case latency = "首包响应"
     case stability = "稳定性"
 
     public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "场景推荐": self = .scenarioScore
+        case "稳态速度", "下载速度": self = .speed
+        case "首包响应", "低延迟": self = .latency
+        case "稳定性": self = .stability
+        default: self = .scenarioScore
+        }
+    }
 }
 
 public enum TestScope: String, CaseIterable, Identifiable, Codable, Sendable {
-    case topByLatency = "优选前 N 个"
-    case filteredTop = "筛选前 N 个"
-    case allAvailable = "全部可用"
+    case topByLatency = "分区均衡优选"
+    case filteredTop = "当前筛选列表"
+    case allAvailable = "全部可用节点"
 
     public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "分区均衡优选", "优选前 N 个": self = .topByLatency
+        case "当前筛选列表", "筛选前 N 个": self = .filteredTop
+        case "全部可用节点", "全部可用": self = .allAvailable
+        default: self = .topByLatency
+        }
+    }
 }
 
 public enum SpeedTargetPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case cloudflare = "Cloudflare"
     case appleCDN = "Apple CDN"
+    case cachefly = "CacheFly 国际"
     case custom = "自定义 URL"
 
     public var id: String { rawValue }

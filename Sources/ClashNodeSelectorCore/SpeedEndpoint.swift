@@ -6,13 +6,15 @@ public struct SpeedTarget: Equatable, Sendable {
     public let host: String
     public let isCloudflareEndpoint: Bool
     public let isAppleCDNEndpoint: Bool
+    public let isCacheFlyEndpoint: Bool
 
     public static let cloudflare = SpeedTarget(
         preset: .cloudflare,
         baseURLString: "https://speed.cloudflare.com/__down",
         host: "speed.cloudflare.com",
         isCloudflareEndpoint: true,
-        isAppleCDNEndpoint: false
+        isAppleCDNEndpoint: false,
+        isCacheFlyEndpoint: false
     )
 
     /// Apple's official `networkQuality` high-bandwidth streaming CDN endpoint.
@@ -21,7 +23,18 @@ public struct SpeedTarget: Equatable, Sendable {
         baseURLString: "https://mensura.cdn-apple.com/api/v1/gm/large",
         host: "mensura.cdn-apple.com",
         isCloudflareEndpoint: false,
-        isAppleCDNEndpoint: true
+        isAppleCDNEndpoint: true,
+        isCacheFlyEndpoint: false
+    )
+
+    /// Global international Anycast CDN benchmark file (never in China DIRECT rules, independent of Cloudflare WARP).
+    public static let cachefly = SpeedTarget(
+        preset: .cachefly,
+        baseURLString: "https://cachefly.cachefly.net/100mb.test",
+        host: "cachefly.cachefly.net",
+        isCloudflareEndpoint: false,
+        isAppleCDNEndpoint: false,
+        isCacheFlyEndpoint: true
     )
 
     public static func resolve(preset: SpeedTargetPreset, customURL: String) throws -> SpeedTarget {
@@ -30,6 +43,8 @@ public struct SpeedTarget: Equatable, Sendable {
             return .cloudflare
         case .appleCDN:
             return .appleCDN
+        case .cachefly:
+            return .cachefly
         case .custom:
             let trimmed = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let components = URLComponents(string: trimmed),
@@ -42,28 +57,44 @@ public struct SpeedTarget: Equatable, Sendable {
             let isCloudflare = host.caseInsensitiveCompare("speed.cloudflare.com") == .orderedSame
                 && components.path.contains("__down")
             let isApple = host.caseInsensitiveCompare("mensura.cdn-apple.com") == .orderedSame
+            let isCacheFly = host.caseInsensitiveCompare("cachefly.cachefly.net") == .orderedSame
             return SpeedTarget(
                 preset: .custom,
                 baseURLString: trimmed,
                 host: host,
                 isCloudflareEndpoint: isCloudflare,
-                isAppleCDNEndpoint: isApple
+                isAppleCDNEndpoint: isApple,
+                isCacheFlyEndpoint: isCacheFly
             )
+        }
+    }
+
+    /// Ordered fallback targets when a preset is intercepted by a `DIRECT` rule in RULE mode.
+    public var fallbackCandidates: [SpeedTarget] {
+        switch preset {
+        case .appleCDN:
+            return [.cloudflare, .cachefly]
+        case .cloudflare:
+            return [.cachefly, .appleCDN]
+        case .cachefly:
+            return [.cloudflare, .appleCDN]
+        case .custom:
+            return []
         }
     }
 
     public func makeProbeURL(nonce: String) -> String {
         if isCloudflareEndpoint {
-            return makeDownloadURL(bytes: 1_000_000, nonce: nonce, extraQueryName: "routeprobe")
+            return makeDownloadURL(bytes: 2_000_000, nonce: nonce, extraQueryName: "routeprobe")
         }
-        if isAppleCDNEndpoint {
+        if isAppleCDNEndpoint || isCacheFlyEndpoint {
             return "\(baseURLString)?routeprobe=\(nonce)"
         }
         return makeDownloadURL(bytes: nil, nonce: nonce, extraQueryName: "routeprobe")
     }
 
     public func makeDownloadURL(bytes: Int?, nonce: String, extraQueryName: String = "nonce") -> String {
-        if isAppleCDNEndpoint {
+        if isAppleCDNEndpoint || isCacheFlyEndpoint {
             return "\(baseURLString)?\(extraQueryName)=\(nonce)"
         }
         guard isCloudflareEndpoint, var components = URLComponents(string: baseURLString) else {
@@ -124,8 +155,10 @@ public enum ThroughputCalculator {
         let activeDuration = max(trace.endTime - trace.firstByteTime, 0.005)
         let sparkline = buildSparklineMBps(from: trace, bucketCount: 14)
 
+        let burstAnalysis = analyzeBurstThrottle(trace: trace, activeDuration: activeDuration, sparkline: sparkline)
+
         if activeDuration >= 1.1, trace.ticks.count >= 3 {
-            let warmup = min(0.8, activeDuration * 0.25)
+            let warmup = min(0.95, activeDuration * 0.25)
             let steadyStart = trace.firstByteTime + warmup
             let steadyEnd = trace.endTime
             let steadyDuration = steadyEnd - steadyStart
@@ -135,13 +168,25 @@ public enum ThroughputCalculator {
                 let endBytes = max(trace.totalBytes, interpolatedBytes(at: steadyEnd, in: trace.ticks))
                 let steadyBytes = max(0, endBytes - startBytes)
 
-                if steadyBytes >= trace.totalBytes * 0.25, steadyBytes > 0 {
+                // Even if an airport bursts 80% of bytes in the first 0.8s and throttles to a trickle later,
+                // do NOT fall back to totalBytes/activeDuration (which would reward the burst cheat!).
+                if steadyBytes > 0, (steadyBytes >= trace.totalBytes * 0.12 || burstAnalysis.isThrottled) {
+                    let rawPostWarmupBps = steadyBytes / steadyDuration
+                    let effectiveBps: Double
+                    if burstAnalysis.isThrottled, let tailMB = burstAnalysis.tailSteadyMBps {
+                        effectiveBps = min(rawPostWarmupBps, tailMB * 1_000_000.0)
+                    } else {
+                        effectiveBps = rawPostWarmupBps
+                    }
                     return DownloadSample(
                         bytes: trace.totalBytes,
                         totalDuration: totalDuration,
                         steadyDuration: steadyDuration,
-                        bytesPerSecond: steadyBytes / steadyDuration,
+                        bytesPerSecond: effectiveBps,
                         ttfbMs: trace.ttfbMs,
+                        peakEarlyMBps: burstAnalysis.peakEarlyMBps,
+                        tailSteadyMBps: burstAnalysis.tailSteadyMBps,
+                        isBurstThrottled: burstAnalysis.isThrottled,
                         sparklineMBps: sparkline
                     )
                 }
@@ -154,8 +199,39 @@ public enum ThroughputCalculator {
             steadyDuration: activeDuration,
             bytesPerSecond: trace.totalBytes / activeDuration,
             ttfbMs: trace.ttfbMs,
+            peakEarlyMBps: burstAnalysis.peakEarlyMBps,
+            tailSteadyMBps: burstAnalysis.tailSteadyMBps,
+            isBurstThrottled: burstAnalysis.isThrottled,
             sparklineMBps: sparkline
         )
+    }
+
+    /// Detects airport token-bucket burst shaping (e.g., first 1s bursts at 25 MB/s, last 40% collapses to 2 MB/s).
+    private static func analyzeBurstThrottle(
+        trace: StreamTrace,
+        activeDuration: Double,
+        sparkline: [Double]
+    ) -> (peakEarlyMBps: Double?, tailSteadyMBps: Double?, isThrottled: Bool) {
+        guard activeDuration >= 2.1, trace.ticks.count >= 5 else {
+            return (sparkline.max(), nil, false)
+        }
+
+        // Measure early burst window [10%..45%] (or maximum of early sparkline buckets) vs tail window [58%..100%].
+        let earlyStart = trace.firstByteTime + activeDuration * 0.06
+        let earlyEnd = trace.firstByteTime + activeDuration * 0.42
+        let earlyBytes = max(0, interpolatedBytes(at: earlyEnd, in: trace.ticks) - interpolatedBytes(at: earlyStart, in: trace.ticks))
+        let earlyAvgMBps = (earlyBytes / max(earlyEnd - earlyStart, 0.15)) / 1_000_000.0
+        let earlyBucketPeak = sparkline.prefix(6).max() ?? earlyAvgMBps
+        let peakEarly = max(earlyAvgMBps, earlyBucketPeak * 0.88)
+
+        let tailStart = trace.firstByteTime + activeDuration * 0.58
+        let tailEnd = trace.endTime
+        let tailBytes = max(0, max(trace.totalBytes, interpolatedBytes(at: tailEnd, in: trace.ticks)) - interpolatedBytes(at: tailStart, in: trace.ticks))
+        let tailMBps = (tailBytes / max(tailEnd - tailStart, 0.25)) / 1_000_000.0
+
+        // Trigger burst-throttle warning when early burst was fast (>= 3.5 MB/s) and tail collapsed by > 55%.
+        let isThrottled = peakEarly >= 3.5 && tailMBps <= peakEarly * 0.45 && (peakEarly - tailMBps) >= 2.5
+        return (peakEarly, tailMBps, isThrottled)
     }
 
     public static func calculateParallelStreams(
@@ -179,7 +255,7 @@ public enum ThroughputCalculator {
 
         let commonSpan = earliestEnd - earliestFirstByte
         if commonSpan >= 1.1, traces.allSatisfy({ $0.ticks.count >= 2 }) {
-            let warmup = min(0.8, commonSpan * 0.25)
+            let warmup = min(0.85, commonSpan * 0.25)
             let steadyStart = earliestFirstByte + warmup
             let steadyEnd = earliestEnd
             let steadyDuration = steadyEnd - steadyStart
@@ -191,7 +267,7 @@ public enum ThroughputCalculator {
                     return sum + max(0, endB - startB)
                 }
 
-                if steadyBytes >= totalBytes * 0.2, steadyBytes > 0 {
+                if steadyBytes >= totalBytes * 0.15, steadyBytes > 0 {
                     return ParallelDownloadResult(
                         bytes: totalBytes,
                         steadyDuration: steadyDuration,

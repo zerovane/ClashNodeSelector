@@ -65,18 +65,8 @@ struct MenuBarContentView: View {
                 .frame(width: 8, height: 8)
 
             VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text("Clash 节点顾问")
-                        .font(.system(size: 13, weight: .semibold))
-                    if let group = model.activeGroup, group.isDedicatedSubGroup {
-                        Text("分流组·零打断")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.12), in: Capsule())
-                    }
-                }
+                Text("Clash 节点顾问")
+                    .font(.system(size: 13, weight: .semibold))
                 Text(model.currentNodeName.isEmpty ? "未连接 Mihomo" : "当前：\(model.currentNodeName)")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
@@ -98,7 +88,7 @@ struct MenuBarContentView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
-                .frame(width: 112)
+                .frame(width: 118)
                 .disabled(model.isLoading || model.isTesting)
             }
 
@@ -119,7 +109,7 @@ struct MenuBarContentView: View {
                 Button {
                     model.startSmartTestTask(singleTarget: nil)
                 } label: {
-                    Label("极速漏斗优选", systemImage: "bolt.fill")
+                    Label("开始实测优选", systemImage: "bolt.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -129,7 +119,7 @@ struct MenuBarContentView: View {
                 Button {
                     model.startLatencyOnlyTask()
                 } label: {
-                    Label("零切流测连通", systemImage: "checkmark.shield")
+                    Label("仅测解锁", systemImage: "checkmark.shield")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
@@ -172,12 +162,14 @@ struct MenuBarContentView: View {
         } else {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("「\(model.scenarioProfile.shortTitle)」Top 推荐")
+                    Text(model.testedSpeedCount > 0
+                         ? "「\(model.scenarioProfile.shortTitle)」实测 Top 推荐"
+                         : "候选节点（点击开始实测优选测带宽）")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
                     if model.protectedHighMultiplierCount > 0 {
-                        Text("已保护 \(model.protectedHighMultiplierCount) 个高倍节点")
+                        Text("保护 \(model.protectedHighMultiplierCount) 个高倍")
                             .font(.system(size: 9))
                             .foregroundStyle(.secondary)
                     }
@@ -239,21 +231,27 @@ private struct MenuBarNodeRow: View {
     private var scoreColor: Color {
         guard let s = scoreValue else { return .secondary }
         if s >= 78 { return .green }
-        if s >= 55 { return .accentColor }
+        if s >= 52 { return .accentColor }
         return .orange
     }
 
     private var metricSummary: String {
         var parts: [String] = []
-        if let speed = node.medianSpeed {
-            parts.append(String(format: "%.1f MB/s", speed))
+        if let speed = node.sustainedSpeed {
+            parts.append(String(format: "稳态 %.1f MB/s", speed))
         }
-        if let ms = node.delayMs {
-            parts.append(String(format: "%.0f ms", ms))
+        if let ttfb = node.ttfbMs {
+            parts.append(String(format: "首包 %.0f ms", ttfb))
+        } else if let svc = node.scenarioServiceMedianDelayMs(for: profile) {
+            parts.append(String(format: "探针 %.0f ms", svc))
+        } else if let ms = node.delayMs {
+            parts.append(String(format: "空包 %.0f ms", ms))
         } else if node.isTimedOut {
             parts.append("超时")
         }
-        if let bloat = node.bufferbloatDeltaMs, profile == .realtime {
+        if node.isBurstThrottled {
+            parts.append("掉速")
+        } else if let bloat = node.bufferbloatDeltaMs, profile == .realtime {
             parts.append(String(format: "满载+%.0fms", bloat))
         }
         return parts.isEmpty ? node.stabilityLabel : parts.joined(separator: " · ")
@@ -294,7 +292,7 @@ private struct MenuBarNodeRow: View {
                 }
                 Text(metricSummary)
                     .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(node.isBurstThrottled ? Color.orange : Color.secondary)
                     .lineLimit(1)
             }
 

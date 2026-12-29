@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 - 2026-12-26
+
+- **Real User-Experience Responsiveness (HTTPS TTFB & Service RTT)**: Replace misleading empty-packet `gstatic.com/generate_204` delay scoring with real end-to-end HTTPS Time-To-First-Byte (`ttfbMs`) blended with target service probe RTT (`OpenAI`, `Gemini`, `GitHub API`, `YouTube`, `TikTok`, `Disney+`, `Telegram`), and show empty-packet ping alongside real TTFB for clear comparison.
+- **Honest Data-Plane Scoring**: Remove inflated Stage-0 latency estimate scores (`80*`) and prevent unverified ping-only nodes from being recommended until verified data-plane throughput completes.
+- **Zero-Race Route Capture & Pre-Flight Self-Check**: Add `RouteCaptureGate` and first-chunk probe suspension (`< 16 KB`) so ultra-fast nodes (`50+ MB/s`) never fail `/connections` route verification; add `observeCurrentRoute` pre-flight diagnosis with automatic `DIRECT` rule fallback across **Cloudflare / Apple CDN / CacheFly** and automatic parent-group bridging + multi-group atomic restoration for sub-groups.
+- **Sustained 3.3s Throughput, Same-Column Consistency & Burst-Throttle Detection**: Upgrade Stage 1 to a full `3.3s` post-handshake sustained benchmark across all tested candidates (with `< 0.18 MB/s` dead-crawl early abort), detect airport token-bucket speed collapses (`突发掉速`), unify primary table speeds to same-unit single-stream sustained `MB/s`, and run Top-4 4-way concurrency & Bufferbloat checks across all 3 scenarios (including AI Productivity).
+- **Stratified Region-Bucket Sampling & Explicit Scope Selector**: Sample candidates across region buckets (`HK`, `TW`, `JP`, `SG`, `US`, `KR`, `EU`, etc.) rather than raw lowest ping, upgrade default candidate limit to `12`, and surface a direct scope selector (`均衡测 8/12/20/35 个`, `测筛选`, `测全部`) in the top toolbar.
+
 ## 0.4.0 - 2026-12-25
 
 - **Native Streaming Engine (Zero `curl`)**: Replace all `/usr/bin/curl` subprocesses in `DownloadRunner` with native in-process `URLSessionDataDelegate` streaming over local HTTP and SOCKS5 proxies (including proxy authentication), plus 14-bucket throughput sparklines and TTFB tracking.
